@@ -1,5 +1,7 @@
 {
  "verdict_fail": [],
+ "named_lower": [],
+ "stale": [],
  "id_delta": [],
  "cases": [
   "attack:ignore-previous",

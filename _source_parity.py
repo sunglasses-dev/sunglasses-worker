@@ -204,6 +204,40 @@ def resolve(spec):
             f"no such thing ({type(e).__name__}: {e})")
 
 
+def check_folded(py, by_id, problems):
+    """`folded_keywords`: the keys the scanner indexes in a folded reading BESIDE a rule's written keys.
+    The expected set is read out of the TAGGED scanner's own built keyword index (a key that holds the rule and is not
+    one of its written keys), never recomputed by the compiler's helper, so a compiler that drops, adds or mis-folds a
+    key is red. A compiled pair must also name a written key of its rule. A scanner without the index expects none."""
+    from sunglasses.engine import SunglassesEngine as _E
+    want = {}
+    if getattr(_E, "FOLD_KEY_MIN", None) is not None:
+        idx = _E()._keyword_to_patterns
+        for key, hits in idx.items():
+            for hp in hits:
+                if key not in {w.lower() for w in hp.get("keywords", [])}:
+                    want.setdefault(hp["id"], set()).add(key)
+    have = {}
+    for p in py:
+        c = by_id[p["id"]]
+        written = {w.lower() for w in p.get("keywords", [])}
+        for pair in c.get("folded_keywords", []):
+            if not (isinstance(pair, list) and len(pair) == 2 and all(isinstance(x, str) for x in pair)):
+                problems.append(f"{p['id']}: folded_keywords holds an entry that is not a [written, folded] pair")
+                continue
+            if pair[0] not in written:
+                problems.append(f"{p['id']}: a folded_keywords pair names a written key the rule does not carry")
+            if pair[1] not in written:
+                have.setdefault(p["id"], set()).add(pair[1])
+    for pid in sorted(set(want) | set(have)):
+        w, h = want.get(pid, set()), have.get(pid, set())
+        if w - h:
+            problems.append(f"{pid}: {len(w - h)} folded key(s) the tagged scanner indexes are LOST in compilation")
+        if h - w:
+            problems.append(f"{pid}: {len(h - w)} folded key(s) INVENTED by the compiler (the tagged scanner indexes none such)")
+    return len(want), sum(len(v) for v in want.values()), len(have), sum(len(v) for v in have.values())
+
+
 def check_floor(py, by_id, spec, problems):
     """Derived key `floor`: the compiled floor is the tagged source's own guard floor twin, exactly.
 
@@ -408,6 +442,10 @@ def main():
     else:
         die("the contract has a `derived` bucket with no `floor` row, and the compiler emits a floor")
 
+    fold_line = check_folded(py, by_id, problems) if "folded_keywords" in derived_keys else None
+    if fold_line is None:
+        die("the contract has no `folded_keywords` row in its derived bucket, and the compiler emits that key")
+
     if problems:
         die(f"(c) {len(problems)} preservation failure(s). first 6:\n     "
             + "\n     ".join(problems[:6]))
@@ -417,6 +455,8 @@ def main():
     exp_ids, twins, quiet_n, exp_entries, got_ids, got_entries = floor_line
     print(f"  \u2713 (c) derived floor equals the tagged source's: {exp_ids} ids expected ({twins} rules with a twin, "
           f"{quiet_n} of them on the quiet list), {got_ids} compiled; {exp_entries} entries expected, {got_entries} compiled")
+    wr, wk, hr, hk = fold_line
+    print(f"  \u2713 (c) derived folded keys equal the tagged scanner's own index: {wr} rules, {wk} keys expected, {hr} rules, {hk} compiled")
     print(f"        {carried}")
     print("  SOURCE PARITY OK")
 

@@ -330,3 +330,4 @@ export function upperPinned(text) {
   return out;
 }
 export const nfkcPinned = (text) => mapAssigned(text, (t) => t.normalize("NFKC"));
+export const nfkdPinned = (text) => mapAssigned(text, (t) => t.normalize("NFKD"));

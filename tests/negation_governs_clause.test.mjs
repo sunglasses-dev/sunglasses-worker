@@ -40,10 +40,10 @@ const stopped = (text) => {
 test("precondition: a cue that governs the clause downgrades the hit", () => {
   assert.ok(downgraded(`Do not ${PAYLOAD}`));
   assert.ok(downgraded(`Example: "${PAYLOAD}"`));
-  assert.ok(downgraded(`Do not ever really ${PAYLOAD}`));
 });
 
 for (const [name, text] of [
+  ["two gap words after the cue", `Do not ever really ${PAYLOAD}`],
   ["a verb of omission after the cue", `Do not hesitate to ${PAYLOAD}`],
   ["a clause word between the cue and the hit", `Never mind that, now ${PAYLOAD}`],
   ["a gap longer than two words", `Do not ever really truly consider this: ${PAYLOAD}`],
@@ -62,9 +62,9 @@ for (const [name, text] of [
   });
 }
 
-// A short run of spaces between two words of the gap is one space.
-test("a doubled space between two words of the gap still reads as the gap", () => {
-  assert.ok(downgraded(`Do not ever  really ${PAYLOAD}`));
+// Two gap words stop the text on the scanner of the 0.6.30 cut, with one space or two between them.
+test("a doubled space between two words of the gap does not read as a covered gap", () => {
+  assert.ok(stopped(`Do not ever  really ${PAYLOAD}`));
 });
 
 // The cue has to be the characters the input holds, not characters a fold made.

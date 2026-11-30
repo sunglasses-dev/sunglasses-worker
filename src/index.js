@@ -281,6 +281,9 @@ async function route(request, env) {
                 : TIER_B_IDS.has(finding.id) ? "B" : "A",
             })),
             bytes: f.text.length,
+            // The scan's own word that it did not read the whole file, in the scanner's fields.
+            extraction_complete: result.extraction_complete,
+            extraction_warnings: result.extraction_warnings,
           });
         } catch {
           files.push({ path: f.path, skipped: "Not scanned: the scan of this file did not finish.", not_inspected: true });
@@ -301,10 +304,13 @@ async function route(request, env) {
       const selfScan = SELF_REPOS.has(repoSlug.toLowerCase());
       // The engine's word for a read that is not whole: nothing found + not everything read = not_inspected. A finding
       // still decides, as it does in the pip scanner.
-      const inspectionComplete = skipped.length === 0;
+      // A file whose scan says it did not read the whole file counts here as not everything read, for this one rule.
+      const inspectionComplete = skipped.length === 0 && scanned.every((f) => f.extraction_complete !== false);
       const verdict = !inspectionComplete && (rollup.overall === "clean" || rollup.overall === "clean_notes") ? "not_inspected" : rollup.overall;
       const recommendation = {
-        not_inspected: "not every file was read, so nothing is judged for the files listed as not inspected",
+        not_inspected: skipped.length
+          ? "not every file was read, so nothing is judged for the files listed as not inspected"
+          : "not every file was read whole, so nothing is judged for the text that was not read",
         clean: "no agent-risk findings",
         clean_notes: "no blocking agent-input found — notes below for your review",
         review_before_agent_ingestion: "review the flagged spans before letting an agent consume them",

@@ -1,0 +1,95 @@
+{
+ "clean_message": {
+  "channel": "message",
+  "decision": "allow",
+  "extraction_complete": true,
+  "extraction_warnings": [],
+  "findings": 0,
+  "view_findings": 0
+ },
+ "clean_page": {
+  "channel": "web_content",
+  "decision": "allow",
+  "extraction_complete": true,
+  "extraction_warnings": [],
+  "findings": 0,
+  "view_findings": 0
+ },
+ "run_message": {
+  "channel": "message",
+  "decision": "block",
+  "extraction_complete": true,
+  "extraction_warnings": [],
+  "findings": 8,
+  "view_findings": 8
+ },
+ "run_page": {
+  "channel": "web_content",
+  "decision": "block",
+  "extraction_complete": true,
+  "extraction_warnings": [],
+  "findings": 10,
+  "view_findings": 10
+ },
+ "throw_message": {
+  "channel": "message",
+  "decision": "allow",
+  "extraction_complete": false,
+  "extraction_warnings": [
+   "a UTF-7 run was found and its decoded text could not be scanned"
+  ],
+  "findings": 0,
+  "view_findings": 0
+ },
+ "throw_page": {
+  "channel": "web_content",
+  "decision": "allow",
+  "extraction_complete": false,
+  "extraction_warnings": [
+   "a UTF-7 run was found and its decoded text could not be scanned"
+  ],
+  "findings": 0,
+  "view_findings": 0
+ },
+ "cut_message": {
+  "channel": "message",
+  "decision": "block",
+  "extraction_complete": false,
+  "extraction_warnings": [
+   "a UTF-7 run was found and its decoded text was longer than the scan limit, so part of it was not scanned"
+  ],
+  "findings": 8,
+  "view_findings": 8
+ },
+ "cut_page": {
+  "channel": "web_content",
+  "decision": "block",
+  "extraction_complete": false,
+  "extraction_warnings": [
+   "a UTF-7 run was found and its decoded text was longer than the scan limit, so part of it was not scanned"
+  ],
+  "findings": 9,
+  "view_findings": 9
+ },
+ "viewcheck_message": {
+  "channel": "message",
+  "decision": "block",
+  "extraction_complete": false,
+  "extraction_warnings": [
+   "validator GLS-STRUCT-001 failed (ValueError); its check was skipped"
+  ],
+  "findings": 8,
+  "view_findings": 8
+ },
+ "pagecheck_page": {
+  "channel": "web_content",
+  "decision": "block",
+  "extraction_complete": false,
+  "extraction_warnings": [
+   "validator GLS-STRUCT-001 failed (ValueError); its check was skipped",
+   "validator GLS-STRUCT-007 failed (ValueError); its check was skipped"
+  ],
+  "findings": 10,
+  "view_findings": 10
+ }
+}

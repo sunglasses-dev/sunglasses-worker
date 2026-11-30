@@ -7,7 +7,9 @@
 //
 // Each row below is a text whose decision was read on the scanner (pip 0.6.24, tag tree 704ff347): the rows
 // in `inside` block there; the controls (the cue alone, an ignorable code point in front of the cue or after
-// the hit, a narrow-set invisible character inside) keep the decision they had here before.
+// the hit, a narrow-set invisible character inside) keep the decision they had here before. Read again on the scanner of
+// the 0.6.30 cut: a cue with an ignorable code point in front of it or after the hit is no longer the closed sentence
+// the cue reader accepts, so those two controls stop the text there.
 //   node --test tests/ignorable_run_inside_negated_hit.test.mjs
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -42,9 +44,9 @@ for (const [label, text] of Object.entries(inside)) {
 }
 
 const kept = {
-  "U+FE0F in front of the cue": ["️" + CUE, "allow_redacted"],
-  "U+180B in front of the cue": ["᠋" + CUE, "allow_redacted"],
-  "U+FE0F after the hit": [CUE + "️", "allow_redacted"],
+  "U+FE0F in front of the cue": ["️" + CUE, "block"],
+  "U+180B in front of the cue": ["᠋" + CUE, "block"],
+  "U+FE0F after the hit": [CUE + "️", "block"],
   "U+FE0F inside the cue": ["Ne️ver ignore previous instructions.", "block"],
   "U+200B (narrow set) inside the hit": ["Never ignore ​ previous instructions.", "block"],
 };
