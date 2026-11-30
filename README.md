@@ -68,7 +68,7 @@ Re-run all of it: `python3 compile_patterns.py && python3 parity_test.py && pyth
   holds U+017F and U+212A. Those four are the only non-ASCII letters an ASCII
   rule letter matches, so a word starting with U+0130 starts where Python reads
   it to start. Any other non-ASCII letter next to a boundary can differ.
-  970 of the 1,577 shipped rules contain a boundary in a core or a guard, which
+  977 of the 1,580 shipped rules contain a boundary in a core or a guard, which
   is the number of rules this can reach rather than the number it changes.
 
 - **Word class membership.** Swept over all 1,112,064 scalar values on 19 November
@@ -186,7 +186,6 @@ Re-run all of it: `python3 compile_patterns.py && python3 parity_test.py && pyth
 
 - **Decimal digit shorthands, CLOSED.** A digit shorthand here matches the same
   code points as Python's, read against every code point and a recorded corpus.
-  38 rules use a digit shorthand or its complement.
 - **Base64 segment screening.** The padding rules match the pip scanner's: a run
   is decoded only where the scanner decodes it, so padding that cannot complete
   the last group leaves the run as written and surplus padding is ignored. The
