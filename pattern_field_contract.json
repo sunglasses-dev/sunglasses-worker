@@ -67,6 +67,10 @@
     "match_on": {
       "where": "record"
     },
+    "channel_severity": {
+      "where": "record",
+      "reason": "the scanner 0.6.29 rule set carries it. A rule may name a LOWER severity for some channels; engine.py reads it at load (`_read_channel_severity`) and `_lowered_on_channel` lowers every finding of that rule on that channel. The worker engine reads the same field from the record (readChannelSeverity / lowerForChannel), so it is consulted: a record that drops it serves the rule at its own severity on every channel. Carried whole, as the source wrote it; absent when the source omits it (no default)."
+    },
     "tier": {
       "where": "record"
     },
@@ -115,6 +119,15 @@
       "compare": "id_set_and_entry_count_from_tagged_source",
       "reason": "The compiled floor is the guard floor twin of the engine. The expected id set is every rule that has a twin and is not on the quiet list. The compiled ids that carry a floor are that set exactly, and each carries as many floor regex entries as the twin has regexes that compile. A floor copy that did not convert is a missing entry and is red.",
       "measured": "on tag v0.6.25 (75ac4fdf): 1566 rules, 596 with a twin, 535 expected floor ids with 535 entries; the compile report says floor_copies 535, failed 0"
+    },
+    "folded_keywords": {
+      "where": "derived",
+      "built_from": {
+        "keys": "sunglasses.engine:SunglassesEngine._keyword_to_patterns"
+      },
+      "compare": "set_per_rule_from_tagged_scanner_index",
+      "reason": "The scanner from 0.6.29 on indexes a keyword that reads differently after the scan's own fold in that reading beside the written one. The compiler writes [written key, folded reading] pairs, read through the scanner's own helpers and exclusions. The engine adds each folded reading to its keyword index right after the written key and lists a rule once under it. The expected set per rule is read out of the tagged scanner's built keyword index, a key that holds the rule and is not one of its written keys. A folded key is never counted as a keyword of the rule.",
+      "measured": "on tag v0.6.29 (b3935c4e): 83 rules and 123 keys in the scanner's built index, 0 on mechanisms"
     }
   }
 }

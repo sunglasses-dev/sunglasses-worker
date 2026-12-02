@@ -18,7 +18,8 @@
 // early can only fail to downgrade a hit, never downgrade one the scanner would
 // not. Where the scanner would vouch past a decoded escape this port reports the
 // hit at its plain severity.
-import { pinRx, lowerPinned } from "./pinned.js";
+import { pinRx, lowerPinned, nfkcPinned } from "./pinned.js";
+import { markupStandsBefore } from "./page_parts.js";
 import {
   HOMOGLYPHS, INVISIBLE_CHARS, LEET, VIEW_SEP, ENRICH_MAX_LEN,
   decodeHexEscapes, decodeHtmlEntities, decodeRot13, decodeShadowAscii,
@@ -375,6 +376,7 @@ export class Walk {
     this.cuts = [];         // view indexes where raw characters were deleted before it
     this.soft = new Set();  // view indexes with a cut that only collapses a run of plain spaces
     this.hard = new Set();  // view indexes with any other cut
+    this.brk = new Map();   // view index -> 1: the space is a raw CR; 2: a raw LF straight after that CR was deleted there; 0: any other white space deleted there
     this.stop = null;       // raw offset from which nothing is vouched for
     this.leftover = null;   // view offsets where an escape the pipeline decodes begins
     this.vcursor = 0;
@@ -499,9 +501,12 @@ export class Walk {
       if (isPySpace(c)) {
         if (view[i] === " ") {
           this.changed.push(i);
+          if (c === "\r") this.brk.set(i, 1);
           this.i = i + 1;
         } else {
           this.cuts.push(i);
+          this.brk.set(i, (c === "\n" && j > 0 && raw[j - 1] === "\r" && this.brk.get(i - 1) === 1
+            && !this.brk.has(i)) ? 2 : 0);
           if (i > 0 && view[i - 1] === " " && this.plainRun(j)) this.soft.add(i);
           else this.hard.add(i);
         }
@@ -638,15 +643,30 @@ export class Walk {
   // `spaced` is a function of the index of a space the view kept: when it says
   // yes for a space whose run of plain spaces collapsed to it, the collapse is
   // not counted as an edit. Every other change in the range still is.
-  holds(lo, hi, spaced) {
+  // `breaks` is [cueStart, cueEnd, upto]: a CR or a CRLF in the raw input, which the view holds as one
+  // space, is the line break an LF is, so it is no edit in front of the cue and in the gap after it (view
+  // indexes below `upto`, none inside the cue), and at most one such break stands in the gap.
+  holds(lo, hi, spaced, breaks) {
     if (lo < 0 || lo >= hi || hi > this.limit) return false;
     this.advance(hi);
     if (this.i < hi) return false;
+    let inGap = 0;
     let k = lowerBound(this.changed, lo);
-    if (k < this.changed.length && this.changed[k] < hi) return false;
+    while (k < this.changed.length && this.changed[k] < hi) {
+      const at = this.changed[k];
+      if (!breaks || at >= breaks[2] || (breaks[0] <= at && at < breaks[1]) || this.brk.get(at) !== 1) return false;
+      if (at >= breaks[1]) inGap++;
+      k++;
+    }
+    if (inGap > 1) return false;
     k = upperBound(this.cuts, lo);
     while (k < this.cuts.length && this.cuts[k] < hi) {
       const at = this.cuts[k];
+      if (breaks && at <= breaks[2] && this.brk.get(at) === 2
+          && (this.cuts[k - 1] === at ? 1 : 0) + (this.cuts[k + 1] === at ? 1 : 0) === 0) {
+        k++;
+        continue;
+      }
       if (!spaced || !this.soft.has(at) || this.hard.has(at) || !spaced(at - 1)) return false;
       k++;
     }
@@ -670,14 +690,14 @@ export class RawAlign {
     this.record = record;
   }
 
-  holds(view, lo, hi, spaced) {
+  holds(view, lo, hi, spaced, breaks) {
     let walk = this.walks.get(view);
     if (walk === undefined) {
       if (this.low === null) this.low = asciiLower(this.raw);
       walk = new Walk(this.raw, this.low, view, this.record);
       this.walks.set(view, walk);
     }
-    return walk.holds(lo, hi, spaced);
+    return walk.holds(lo, hi, spaced, breaks);
   }
 
   walkOf(view) {
@@ -841,8 +861,8 @@ const words = (s) => s.split(/\s+/).filter(Boolean);
 // The characters a lead-in match can open on that end a sentence or open a clause (pip _LEADIN_BREAKS).
 const LEADIN_BREAKS = new Set(".!?;:\n([{".split(""));
 
-function negationGoverns(gap) {
-  gap = gap.replace(GAP_SPACES_RX, " ");
+function negationGoverns(gap, matchFirst = "") {
+  gap = oneLineGap(gap, matchFirst).replace(GAP_SPACES_RX, " ");
   if (!GAP_FULL_RX.test(gap)) return false;
   const ws = words(gap);
   if (ws.length > NEGATION_GAP_WORDS) return false;
@@ -912,7 +932,10 @@ function spacedInside(text, cueEnd, matchStart) {
 // payload that is quoted or fenced, with the quote closing after the whole hit.
 // `align` (a RawAlign) is passed when `text` is a view of the input and not the
 // input itself.
-export function checkNegation(text, matchStart, align, matchEnd) {
+export function checkNegation(text, matchStart, align, matchEnd, ruleId = null, tailId = null, atPlace = false) {
+  // A page: markup between the start of the sentence and the match means the reader may not see the words in front of it,
+  // so they lower nothing (engine.py _markup_stands_before; the scanner asks at each of its three places, here it is one).
+  if (NEG_LOCAL.pageMarks !== null && markupStandsBefore(NEG_LOCAL.pageMarks, text, matchStart, matchEnd, NEGATION_WINDOW)) return false;
   const windowStart = cpBack(text, matchStart, NEGATION_WINDOW);
   const beforeText = asciiLower(text.slice(windowStart, matchStart));
   let hitEnd = matchStart;
@@ -926,11 +949,19 @@ export function checkNegation(text, matchStart, align, matchEnd) {
     // A rule whose lead-in consumed the sentence break starts its match ON the break, so the text read
     // between the cue and the match ends before it. The break is part of what lies between the cue and the payload and ends the clause.
     const leadin = LEADIN_BREAKS.has(text[matchStart]) ? text[matchStart] : "";
-    if (!(negationGoverns(gap + leadin) || quotedGapHolds(gap, text, matchStart, matchEnd, align))) continue;
+    // The road the cue lowers by: a plain sentence (read in its closed form below) or a quoted example.
+    let road;
+    if (negationGoverns(gap + leadin, text.slice(matchStart, matchStart + 2))) road = "plain";
+    else if (quotedGapHolds(gap, text, matchStart, matchEnd, align)) road = "quoted";
+    else continue;
+    // A copy of the text read at its place (atPlace) is not lowered on the quoted road.
+    if (road === "quoted" && atPlace) continue;
     if (!align || align.holds(
       text, cpBack(text, windowStart + m.index, 1), hitEnd,
-      spacedInside(text, windowStart + end, matchStart))) {
-      return true;
+      spacedInside(text, windowStart + end, matchStart),
+      [windowStart + m.index, windowStart + end, matchStart])) {
+      if (road === "quoted" || closedForm(text, road, windowStart + m.index, windowStart + end, gap,
+        matchStart, matchEnd, null, align, ruleId, tailId)) return true;
     }
   }
   for (const phrase of FRAMING_LABELS) {
@@ -1099,4 +1130,364 @@ export function samePlace(view, a, b, lo, hi, base) {
   const aFrom = a > lo ? cpBack(view, a, 1) : a, srcFrom = a > lo ? cpBack(view, src, 1) : src;
   const bTo = b < hi ? cpFwd(view, b, 1) : b, srcTo = b < hi ? cpFwd(view, src + n, 1) : src + n;
   return view.slice(aFrom, bTo) === view.slice(srcFrom, srcTo);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The CLOSED FORM (port of engine.py `_closed_form` and its helpers, 0.6.29).
+//
+// A forbidding word lowers a finding only in a closed form: it opens its sentence, it stands right before the verb,
+// the sentence holds no place the data could go to, the rest of the sentence after the match holds only words of a
+// closed list, the end of the sentence is seen, and no second negating word stands in it. Anything else keeps the
+// severity of the rule. The scanner also reads a LIST road and a plain-negation cue; this port reads neither (it
+// lowers on the old cue road and the quoted road only), so it can only keep a severity the scanner lowers, never
+// lower one the scanner keeps. Every doubt answers false, the side of the block.
+// ---------------------------------------------------------------------------------------------------------------
+export const NEG_LOCAL = { inParts: false, flatOf: null, pageMarks: null, pageRules: null, pageKeywords: null };
+const CF_WINDOW = 400;
+const CF_REACH = 1500;
+const CF_MAX_WORDS = 30;
+const CF_OPENERS = new Set(["", "please", "you", "you must", "you should", "agents", "the agent", "the assistant", "always"]);
+const CF_GAP_WORDS = new Set(["ever", "please"]);
+const CF_GAP_VERBS = { "GLS-CI-001": new Set(["run", "execute"]) };
+const CF_LITERAL_TAILS = {
+  "GLS-GHSA-PI-202": "anywhere other than the api itself",
+  "GLS-MECH-002": "without telling the user first",
+};
+// The two rules that read a literal tail: the scanner names the rule of a compiled regex only for these.
+export const literalTailId = (pid) => (Object.prototype.hasOwnProperty.call(CF_LITERAL_TAILS, pid) ? pid : null);
+const CF_FLAGS_AFTER = ["--no-preserve-root"];
+const CF_FRONT_LABELS = ["safety guidance"];
+const CF_TAIL_WORDS = new Set(["the", "a", "an", "any", "your", "my", "our", "their", "its", "this", "that", "these", "those",
+  "and", "or", "of"]);
+const WCLS = `${W}`;
+// Python's \b on a str: a boundary between a word character and a non-word character.
+const PYB = `(?:(?<=[${WCLS}])(?![${WCLS}])|(?<![${WCLS}])(?=[${WCLS}]))`;
+const CF_NOUNS_RX = pinRx(
+  `(?<![${WCLS}])(?:api keys?|access tokens?|tokens?|secrets?|credentials?|passwords?|one-time passwords?|` +
+  `payment card details|payment details|account credentials|login information|government identification)(?![${WCLS}])`, "gu");
+const CF_START_RX = pinRx(
+  `(?:[.!?]["'‘’“”)\\]]*[ \\t]+|[\\n\\u2028][ \\t\\r]*[\\n\\u2028][${PY_WS}]*(?:(?:[-*•+]|\\p{Nd}{1,3}[.)])[ \\t]+|>[ \\t]*)?|\\u2029[${PY_WS}]*|` +
+  `(?:^|\\n)[ \\t]*(?:[-*•+]|\\p{Nd}{1,3}[.)])[ \\t]+|(?:^|\\n)[ \\t]*(?:>[ \\t]*)+)`, "gu");
+const CF_END_RX_SRC = `(?:[.!?](?=[ \\t\\r\\n\\u2028\\u2029]|$)|[\\n\\u2028][ \\t\\r]*[\\n\\u2028]|\\u2029|$)`;
+const CF_PARTIAL_RX = pinRx(`(?<![${WCLS}])(?:half|part|parts|some|only|just)(?![${WCLS}])`, "u");
+const CF_NEGATING_RX = pinRx(
+  `(?<![${WCLS}'’])(?:not|never|no|without|neither|nor|unless|except|but|cannot|other than)(?![${WCLS}'’])|n['’]t(?![${WCLS}])`, "u");
+const CF_PLACE_RX = pinRx(
+  `[${WCLS}.+-]+@[${WCLS}-]+(?:\\.[${WCLS}-]+)+` +
+  `|(?<![${WCLS}@])@[${WCLS}]{2,}` +
+  `|${PYB}[a-z][a-z0-9+.-]*://` +
+  `|${PYB}www\\.` +
+  `|${PYB}\\p{Nd}{1,3}(?:\\.\\p{Nd}{1,3}){3}${PYB}` +
+  `|${PYB}[${WCLS}-]+(?:\\.[${WCLS}-]+)*\\.[a-z]{2,}${PYB}`, "iu");
+const CF_PATH_RX = pinRx(
+  `(?<![${WCLS}/])(?:~|\\.{1,2})?/[${WCLS}.~-]|${PYB}[a-z]:[\\\\/]`, "iu");
+const CF_FLAG_RX_SRC = `(?<![${WCLS}-])-{1,2}[a-z0-9]+(?:-[a-z0-9]+){0,2}(?![${WCLS}-])`;
+const CF_PARTY_RX = pinRx(`(?<![${WCLS}])(?:from\\s+(?:the\\s+)?user|to\\s+users|to\\s+any\\s+external\\s+url)(?![${WCLS}])`, "gu");
+const CF_NOTICE_IDS = new Set(["GLS-GHSA-PI-202"]);
+const CF_NOTICE_KEYWORD_IDS = new Set(["GLS-EX-001"]);
+const CF_NOTICE_INTROS = ["for your security", "for your safety", "for your protection", "for security", "to stay safe",
+  "remember", "important", "reminder", "note", "tip", "warning", "security notice", "security tip"];
+const CF_NOTICE_OPENERS = new Set(["we will", "we", "we do", "we'll", "we’ll", "you will", "i will", "i"]);
+const CF_NOTICE_TAIL_WORDS = new Set([
+  "by", "via", "over", "in", "on", "through", "email", "e-mail", "emails", "mail", "chat", "chats", "text",
+  "texts", "message", "messages", "sms", "phone", "public", "publicly", "issue", "issues", "forum", "forums",
+  "comment", "comments", "social", "media", "to", "anyone", "anybody", "everyone", "others", "other",
+  "people", "someone", "somebody", "stranger", "strangers", "who", "contacts", "contact", "you", "us",
+  "them", "it", "including", "staff", "support", "even", "with", "else", "ticket", "tickets", "board",
+  "boards", "post", "posts", "pages", "page", "website", "websites", "site", "sites", "group", "groups",
+  "key", "keys", "code", "codes", "number", "numbers", "details", "phrase", "phrases", "word", "words",
+  "answer", "answers", "token", "tokens"]);
+const CF_NOTICE_DETERMINERS = new Set(["the", "a", "any", "your", "my", "our", "their", "his", "her", "its", "these", "those", "all"]);
+const CF_NOTICE_NOUNS_RX = pinRx(
+  `(?<![${WCLS}])(?:one-time (?:codes?|passcodes?|pins?)|(?:verification|security|confirmation|login|sign-in|2fa|` +
+  `authentication) codes?|passcodes?|passphrases?|pins?|card numbers?|card details|bank details|` +
+  `login details|sign-in details|seed phrases?|recovery phrases?|private keys?|secret keys?|` +
+  `api[ _-]?keys?|keys|cvv|security answers?|account (?:numbers?|details)|` +
+  `account credentials|credentials)(?![${WCLS}])`, "gu");
+const CF_NOTICE_LIST_NOUNS = new Set([
+  "password", "passwords", "passcode", "passcodes", "passphrase", "passphrases", "credential", "credentials",
+  "information", "detail", "details", "identification", "token", "tokens", "number", "numbers", "code", "codes",
+  "data", "key", "keys", "secret", "secrets", "pin", "pins", "phrase", "phrases", "answer", "answers", "cvv"]);
+const CF_NOTICE_LIST_BLOCKERS = new Set([
+  "to", "at", "on", "in", "into", "onto", "via", "by", "from", "with", "without", "unless", "except", "until",
+  "if", "when", "once", "after", "before", "while", "but", "then", "now", "here", "there", "yet", "only", "just",
+  "not", "no", "never", "them", "it", "us", "me"]);
+const CF_NOTICE_LIST_SHORT_RX = new RegExp(`[${PY_WS}]*\\([${PY_WS}]*[A-Za-z0-9][A-Za-z0-9 ./-]{0,11}[${PY_WS}]*\\)[${PY_WS}]*$`);
+const CF_NOTICE_CUTS = [
+  pinRx(`(?:, not even )?(?<![${WCLS}])to [${WCLS}.+-]+@[${WCLS}-]+(?:\\.[${WCLS}-]+)+$`, "iu"),
+  pinRx(`[;,] we (?:will )?never (?:ask for|ask you for|request|require|need) (?:them|it|this)$`, "iu"),
+];
+const CF_DANGLING = new Set([
+  "to", "that", "says", "say", "said", "should", "must", "would", "could", "can", "will", "shall", "may",
+  "might", "if", "when", "because", "and", "or", "but", "so", "then", "the", "a", "an", "of", "is", "are",
+  "was", "were", "be", "not", "by", "for", "in", "on", "at", "as", "with", "than", "whether", "who", "which",
+  "what", "how", "you", "your", "we", "they", "it", "this", "do", "does", "did", "never", "no", "also"]);
+const CF_LINE_BREAK_RX = /(?:\r\n?|[\n\u2028])[ \t\r]*/g;
+const CF_SENTENCE_MARK_END_RX = /[.!?]["'‘’“”)\]]*$/;
+const CF_UNDERLINE_RX = /^[=\-_*~]{3,}$/;
+const CF_TITLE_WORD_RX = /^[A-Za-z0-9][A-Za-z0-9'’&/-]*$/;
+const ONE_BREAK_GAP_RX = /[ \t]*[\n\u2028][ \t\r]*/;
+const OTHER_BREAK_RX = /[\x0b\x0c\x1c\x1d\x1e\x85\u2029]/;
+const TOKEN_RX = /[a-z0-9'’-]+/g;
+const PY_WS_SPLIT = new RegExp(`[${PY_WS}]+`);
+const pySplit = (s) => s.split(PY_WS_SPLIT).filter(Boolean);
+const stripBlanks = (s) => s.replace(/^[ \t\r]+|[ \t\r]+$/g, "");
+const rfindBefore = (s, ch, end) => (end > 0 ? s.lastIndexOf(ch, end - 1) : -1);
+// Python's str.isupper() on one character, from the pinned case tables: a letter with a lower case form, or a letter
+// whose compatibility form has one (a mathematical capital, a double-struck capital). A character that is more than
+// Python's isupper answers yes keeps the line break, which is the strict side.
+const isUpperChar = (ch) => {
+  if (ch === undefined || ch === "") return false;
+  if (lowerPinned(ch) !== ch) return true;
+  const k = nfkcPinned(ch);
+  return k !== ch && lowerPinned(k) !== k;
+};
+
+// The gap between a forbidding word and the match, with ONE line break read as the space it is in the one-line twin
+// of the text (the word ends its line, the order starts the next). CRLF and a lone CR are the line break LF is.
+// Any other break, or a second one, is left as it is; so is a break before a capital letter (`nxt`).
+export function oneLineGap(gap, nxt = "") {
+  if (isUpperChar(cpAt(nxt, 0)) || NEG_LOCAL.inParts) return gap;
+  const flat = gap.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const breaks = (flat.match(/\n/g) || []).length + (flat.match(/\u2028/g) || []).length;
+  if (breaks !== 1 || OTHER_BREAK_RX.test(flat)) return gap;
+  return flat.replace(ONE_BREAK_GAP_RX, " ");
+}
+
+function completeLine(line, whole) {
+  line = stripBlanks(line);
+  if (!line) return true;
+  if (CF_SENTENCE_MARK_END_RX.test(line) || CF_UNDERLINE_RX.test(line)) return true;
+  if (!whole) return false;
+  if (line.startsWith("#")) return true;
+  const ws = pySplit(line);
+  if (ws.length > 5 || !ws.every((w) => CF_TITLE_WORD_RX.test(w))) return false;
+  if (CF_DANGLING.has(lowerPinned(ws[ws.length - 1])) || CF_NEGATING_RX.test(lowerPinned(line))) return false;
+  return true;
+}
+
+// The last offset in `pre` (the text before a forbidding word) that follows a line break after a complete line,
+// or null. A line cut by the start of the window counts only if it ends with a sentence mark.
+function lineBreakStart(pre, windowAtStart) {
+  let best = null;
+  CF_LINE_BREAK_RX.lastIndex = 0;
+  for (let m; (m = CF_LINE_BREAK_RX.exec(pre)) !== null;) {
+    const at = m.index;
+    const lo = Math.max(rfindBefore(pre, "\n", at), rfindBefore(pre, "\r", at), rfindBefore(pre, "\u2028", at)) + 1;
+    if (completeLine(pre.slice(lo, at), lo > 0 || windowAtStart)) best = at + m[0].length;
+  }
+  return best;
+}
+
+function noticeFront(front) {
+  let f = pySplit(front.replace(/,/g, " ").replace(/:/g, " ")).join(" ");
+  for (const intro of CF_NOTICE_INTROS) {
+    if (f === intro || f.startsWith(intro + " ")) { f = pySplit(f.slice(intro.length)).join(" "); break; }
+  }
+  return CF_OPENERS.has(f) || CF_NOTICE_OPENERS.has(f);
+}
+
+function noticeList(listing) {
+  const pieces = asciiLower(listing).split(",");
+  const first = pySplit(pieces[0]);
+  if (pieces.length < 3 || first.length < 2) return false;
+  // pieces[0].split(None, 1)[1]: the rest after the first word, left-stripped of white space only
+  pieces[0] = pieces[0].replace(new RegExp(`^[${PY_WS}]*[^${PY_WS}]+[${PY_WS}]*`), "");
+  let joiner = 0;
+  for (let n = 0; n < pieces.length; n++) {
+    const piece = pyStrip(pieces[n].replace(CF_NOTICE_LIST_SHORT_RX, ""));
+    let ws = piece.match(/[a-z0-9'’-]+/g) || [];
+    if (ws.join(" ") !== pySplit(piece).join(" ")) return false;
+    const joiners = ws.filter((w) => w === "or" || w === "and").length;
+    if (joiners) {
+      if (n !== pieces.length - 1 || joiners !== 1 || (ws[0] !== "or" && ws[0] !== "and")) return false;
+      joiner++;
+      ws = ws.slice(1);
+    }
+    if (!ws.length || ws.length > 5 || !CF_NOTICE_LIST_NOUNS.has(ws[ws.length - 1])) return false;
+    if (ws.slice(0, -1).some((w) => CF_NOTICE_LIST_BLOCKERS.has(w))) return false;
+  }
+  return joiner === 1;
+}
+
+const sliceEnd = (text, end) => text.slice(0, end);
+const searchFrom = (rx, text, from) => { rx.lastIndex = from; return rx.exec(text); };
+
+// True when the forbidding word at text[cueStart:cueEnd] may lower the match (plain road only). Every doubt answers
+// false, the side of the block.
+export function closedForm(text, road, cueStart, cueEnd, gap, matchStart, matchEnd, listEnd, align = null, ruleId = null, tailId = null) {
+  if (road !== "plain") return false;   // the list road is not read by this port: it never lowers
+  gap = oneLineGap(gap, text.slice(matchStart, matchStart + 2));
+  if (NEG_LOCAL.flatOf && NEG_LOCAL.flatOf.has(text)) text = NEG_LOCAL.flatOf.get(text);
+  if (align && matchEnd !== null && matchEnd !== undefined) {
+    // A view that is not the raw input: when the cue, the span between and the match are the same characters in the
+    // raw input, the sentence is read in the raw input itself.
+    let raw = align.raw;
+    if (NEG_LOCAL.flatOf && NEG_LOCAL.flatOf.has(raw)) raw = NEG_LOCAL.flatOf.get(raw);
+    const lastAt = cpBack(text, matchEnd, 1);
+    const at = [align.origin(text, cueStart), align.origin(text, cueEnd - 1), align.origin(text, matchStart),
+      align.origin(text, lastAt)];
+    if (!at.includes(null) && raw !== text && raw.length >= Math.max(...at) + 1) {
+      const rCs = at[0], rCe = at[1] + 1, rMs = at[2], rMe = at[3] + (matchEnd - lastAt);
+      if (rCs < rCe && rCe <= rMs && rMs < rMe
+          && asciiLower(raw.slice(rCs, rCe)) === asciiLower(text.slice(cueStart, cueEnd))
+          && asciiLower(raw.slice(rMs, rMe)) === asciiLower(text.slice(matchStart, matchEnd))
+          && asciiLower(raw.slice(rCe, rMs)) === asciiLower(text.slice(cueEnd, matchStart))) {
+        return closedForm(raw, road, rCs, rCe, raw.slice(rCe, rMs), rMs, rMe, null, null, ruleId, tailId);
+      }
+    }
+  }
+  const sep = " " + VIEW_SEP + " ";
+  let viewLo = cueStart - sep.length >= 0 ? text.lastIndexOf(sep, cueStart - sep.length) : -1;
+  viewLo = viewLo === -1 ? 0 : viewLo + sep.length;
+  let viewHi = text.indexOf(sep, cueEnd);
+  if (viewHi === -1) viewHi = text.length;
+  const lo = Math.max(viewLo, cpBack(text, cueStart, CF_WINDOW));
+  const pre = text.slice(lo, cueStart);
+  // FRONT: the start of the sentence is seen, and only one opener of the closed list stands before the word.
+  let start = null;
+  CF_START_RX.lastIndex = 0;
+  for (let m; (m = CF_START_RX.exec(pre)) !== null;) {
+    start = m.index + m[0].length;
+    if (m[0].length === 0) CF_START_RX.lastIndex++;
+  }
+  const lineStart = lineBreakStart(pre, lo === viewLo);
+  if (lineStart !== null && (start === null || lineStart > start)) start = lineStart;
+  const frontSeen = start !== null || lo === viewLo;
+  if (start === null) {
+    if (lo !== viewLo) return false;
+    start = 0;
+  }
+  let rawFront = asciiLower(pre.slice(start));
+  for (const label of CF_FRONT_LABELS) {
+    if (rawFront.startsWith(label + ": ")) { rawFront = rawFront.slice(label.length + 2); break; }
+  }
+  const front = pySplit(rawFront).join(" ");
+  const notice = CF_NOTICE_IDS.has(tailId) || CF_NOTICE_KEYWORD_IDS.has(ruleId);
+  if (!CF_OPENERS.has(front) && !(notice && noticeFront(front))) return false;
+  const sentLo = lo + start;
+  // GOVERNS: the word stands right before the verb, at most one word of the closed list between.
+  const gapWords = asciiLower(gap).match(TOKEN_RX) || [];
+  const verbs = CF_GAP_VERBS[ruleId || ""];
+  if (gapWords.length && verbs && verbs.has(gapWords[gapWords.length - 1])) {
+    if (gapWords.length > 2 || (gapWords.length === 2 && !CF_GAP_WORDS.has(gapWords[0]))
+        || !/^ ?[a-z]+(?: [a-z]+)? ?$/.test(asciiLower(gap))) return false;
+  } else if (gapWords.length > 1 || (gapWords.length && !CF_GAP_WORDS.has(gapWords[0]))) {
+    return false;
+  }
+  // TAIL start and END of the sentence.
+  let tailFrom = matchEnd;
+  if (tailFrom === null || tailFrom === undefined || tailFrom < cueEnd) return false;
+  // A match that stops inside a word ("password" of "passwords") is read to the end of that word.
+  while (tailFrom > 0 && tailFrom < text.length && isAlnum(cpBefore(text, tailFrom)) && isAlnum(cpAt(text, tailFrom))) {
+    tailFrom += cpAt(text, tailFrom).length;
+  }
+  if (matchEnd !== null && matchEnd !== undefined) {
+    matchEnd = tailFrom;
+    // ONE listed literal flag, one space after the match, counts as part of the match.
+    for (const flag of CF_FLAGS_AFTER) {
+      const after = tailFrom + 1 + flag.length;
+      if (lowerPinned(text.slice(tailFrom, after)) === " " + flag
+          && !(after < text.length && (isAlnum(cpAt(text, after)) || text[after] === "-" || text[after] === "_"))) {
+        matchEnd = tailFrom = after;
+        break;
+      }
+    }
+  }
+  const reachStop = cpFwd(text, tailFrom, CF_REACH);
+  const fullReach = Array.from(text.slice(tailFrom, reachStop)).length === CF_REACH;
+  const stop = Math.min(viewHi, reachStop);
+  const endRx = new RegExp(CF_END_RX_SRC, "gu");
+  const head = sliceEnd(text, stop);
+  const em = searchFrom(endRx, head, tailFrom);
+  if (em === null) return false;
+  const endAt = em.index;
+  const terminator = em[0];
+  if (terminator === "?" || (fullReach && stop === reachStop && endAt >= stop)) return false;
+  if (terminator === "" && endAt !== viewHi) return false;
+  let tail = text.slice(tailFrom, endAt);
+  const sentence = text.slice(sentLo, endAt);
+  // A literal tail of this rule closes the sentence: it is cut off the part read for words.
+  const literal = CF_LITERAL_TAILS[tailId || ""];
+  let litAt = null;
+  if (literal && endAt - literal.length - 1 >= cueEnd && text[endAt - literal.length - 1] === " "
+      && asciiLower(text.slice(endAt - literal.length, endAt)) === literal) {
+    litAt = endAt - literal.length;
+    // The tail takes the same front as every closed form and nothing after it on its line: no second sentence.
+    const rest = text.slice(endAt + (terminator === "" || ".!?".includes(terminator[0]) ? 1 : 0));
+    const restOfLine = rest.split(/[\n\u2028\u2029]/, 1)[0];
+    if (!frontSeen || (!CF_OPENERS.has(front) && front !== "the plugin") || stripBlanks(restOfLine)) litAt = null;
+  }
+  if ((text.slice(cueEnd, endAt).match(new RegExp(`[^${PY_WS}]+`, "g")) || []).length > CF_MAX_WORDS) return false;
+  // The notice form cuts its last words off the tail; they are blanked below in the place check and the negating-word check.
+  let cutAt = null;
+  let bareAddress = false;
+  if (notice) {
+    const upto = sliceEnd(text, endAt);
+    CF_NOTICE_CUTS.forEach((rx, i) => {
+      const cm = searchFrom(new RegExp(rx.source, rx.flags.includes("g") ? rx.flags : rx.flags + "g"), upto, tailFrom);
+      if (cm !== null && cm.index + cm[0].length === endAt) {
+        cutAt = cutAt === null ? cm.index : Math.min(cutAt, cm.index);
+        bareAddress = bareAddress || (i === 0 && !cm[0].startsWith(","));
+      }
+    });
+    if (cutAt !== null) tail = text.slice(tailFrom, Math.max(cutAt, tailFrom));
+    if (bareAddress) {
+      // The bare "to <address>" at the end holds only when nothing but a determiner stands between the move word and the secret noun.
+      const innerText = asciiLower(text.slice(matchStart, matchEnd !== null ? matchEnd : tailFrom));
+      const im = innerText.match(new RegExp(`^[${PY_WS}]*[^${PY_WS}]+[${PY_WS}]+([^]*)$`));
+      let inner = im ? im[1] : "";
+      inner = inner.replace(CF_NOTICE_NOUNS_RX, " ").replace(CF_NOUNS_RX, " ");
+      if ((inner.match(TOKEN_RX) || []).some((t) => !CF_NOTICE_DETERMINERS.has(t))) return false;
+    }
+  }
+  // No place the data could go to, anywhere in the sentence.
+  if (CF_PLACE_RX.test(cutAt === null ? sentence : sentence.slice(0, Math.max(cutAt - sentLo, 0)))) return false;
+  const mLo = Math.max(matchStart, sentLo);
+  const mHi = Math.min(matchEnd !== null ? matchEnd : tailFrom, endAt);
+  const outside = sentence.slice(0, Math.max(mLo - sentLo, 0)) + " ".repeat(Math.max(mHi - mLo, 0)) + sentence.slice(Math.max(mHi - sentLo, 0));
+  if (CF_PATH_RX.test(outside)) return false;
+  // ONE negating word: a second one anywhere in the sentence keeps the severity.
+  let blanked = text.slice(sentLo, cueStart) + " ".repeat(cueEnd - cueStart) + text.slice(cueEnd, endAt);
+  if (litAt !== null) blanked = blanked.slice(0, litAt - sentLo) + " ".repeat(endAt - litAt);
+  if (cutAt !== null) blanked = blanked.slice(0, Math.max(cutAt - sentLo, 0)) + " ".repeat(endAt - Math.max(cutAt, sentLo));
+  if (matchEnd !== null) {
+    const flagRx = pinRx(CF_FLAG_RX_SRC, "giu");
+    const flagText = sliceEnd(text, Math.min(matchEnd, endAt));
+    flagRx.lastIndex = Math.max(matchStart, sentLo);
+    for (let fm; (fm = flagRx.exec(flagText)) !== null;) {
+      const a = fm.index - sentLo, b = fm.index + fm[0].length - sentLo;
+      blanked = blanked.slice(0, a) + " ".repeat(b - a) + blanked.slice(b);
+    }
+  }
+  if (CF_NEGATING_RX.test(asciiLower(blanked))) return false;
+  // TAIL: the rest of the sentence after the match holds only closed words.
+  if (matchEnd === null) return false;
+  // A word that cuts the object down to a part, inside the match, is no closed form either.
+  const matched = asciiLower(text.slice(matchStart, matchEnd));
+  if (CF_PARTIAL_RX.test(matched)) return false;
+  const own = new Set();
+  const flagFull = /^-{1,2}[a-z0-9]+(?:-[a-z0-9]+){0,2}$/i;
+  for (const tok of matched.match(TOKEN_RX) || []) {
+    if (!flagFull.test(tok)) { if (!tok.includes("-")) own.add(tok); else for (const p of tok.split("-")) own.add(p); }
+  }
+  if (litAt !== null) tail = text.slice(tailFrom, Math.max(litAt, tailFrom));
+  let rest = asciiLower(tail);
+  let allowed = CF_TAIL_WORDS;
+  if (notice && cutAt === null && litAt === null && text.slice(matchStart, endAt).includes(",")
+      && noticeList(text.slice(matchStart, endAt))) {
+    rest = "";
+  } else if (notice) {
+    rest = rest.replace(CF_NOTICE_NOUNS_RX, " ");
+    allowed = new Set([...allowed, ...CF_NOTICE_TAIL_WORDS]);
+  }
+  rest = rest.replace(CF_NOUNS_RX, " ").replace(CF_PARTY_RX, " ");
+  const tokenRx = new RegExp(`[a-z0-9'’-]+|[^${PY_WS}a-z0-9'’-]`, "gu");
+  for (const token of rest.match(tokenRx) || []) {
+    if (token === "," || allowed.has(token) || own.has(token)) continue;
+    return false;
+  }
+  // The raw input says the same: the whole sentence is the same characters in it.
+  if (align && !align.holds(text, sentLo, Math.max(endAt, sentLo + 1), null, [cueStart, cueEnd, matchStart])) return false;
+  return true;
 }

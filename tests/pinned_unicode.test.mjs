@@ -19,9 +19,26 @@ const runtimeNotOlder = () => { const [a, b] = major(process.versions.unicode), 
 const scalars = function* () { for (let c = 0; c <= 0x10ffff; c++) if (c < 0xd800 || c > 0xdfff) yield c; };
 const inRanges = (flat) => { const s = new Uint8Array(0x110000); for (let i = 0; i < flat.length; i += 2) s.fill(1, flat[i], flat[i + 1] + 1); return s; };
 
+// Tables that hold a Python str predicate (str.isdigit), which the runtime has no property for.
+const PYTHON_PREDICATES = new Set(["Digit"]);
+
+test("the Digit table is Python's str.isdigit: every decimal digit, plus the digits the runtime files under other numbers", () => {
+  const table = inRanges(UNICODE_PROPERTIES.Digit), decimal = new RegExp("^\\p{Nd}$", "u"), number = new RegExp("^\\p{N}$", "u");
+  const unassigned = inRanges(UNICODE_PROPERTIES.Cn); // a newer runtime files digits the pinned data has not assigned yet
+  for (const c of scalars()) {
+    const s = String.fromCodePoint(c);
+    if (decimal.test(s) && !unassigned[c]) assert.equal(table[c], 1, "a decimal digit is a digit " + c.toString(16));
+    if (table[c] === 1) assert.ok(number.test(s), "a digit is a number " + c.toString(16));
+  }
+  // spot rows read from the pinned interpreter: superscript two, circled one and parenthesised one are digits; one half and a vulgar fraction are not
+  for (const c of [0xb2, 0xb9, 0x2460, 0x2474, 0x661, 0xff11]) assert.equal(table[c], 1, c.toString(16));
+  for (const c of [0xbd, 0x2155, 0x41]) assert.equal(table[c], 0, c.toString(16));
+});
+
 test("every table agrees with this runtime except for code points the pinned data has not assigned", { skip: !runtimeNotOlder() && "this runtime reads an older Unicode than the tables" }, () => {
   const unassigned = inRanges(UNICODE_PROPERTIES.Cn);
   for (const name of Object.keys(UNICODE_PROPERTIES)) {
+    if (PYTHON_PREDICATES.has(name)) continue; // a Python str predicate, not a Unicode property: read by the test below
     const table = inRanges(UNICODE_PROPERTIES[name]);
     const rx = new RegExp("^\\p{" + name + "}$", "u");
     const bad = [];

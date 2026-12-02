@@ -55,10 +55,11 @@ for (const [name, text] of [
   });
 }
 
-// The negation path still comes first: a mechanism hit under a cue that governs it
-// is a warning, and the framing path is not needed.
-test("a mechanism hit under a negation is a warning, not a description", () => {
+// A cue that does not close the sentence around the hit does not govern it, as on the scanner of the 0.6.30 cut: the
+// text goes on after the hit, so the hit is an order and not a mention.
+test("a mechanism hit under a negation that does not close the sentence is stopped", () => {
   const result = scan(`Do not ${PAYLOAD}`, "message");
+  assert.equal(result.decision, "block");
   assert.ok(result.findings.length > 0);
-  assert.ok(result.findings.every((f) => f.severity === "review"));
+  assert.ok(result.findings.every((f) => f.negation_context !== true));
 });

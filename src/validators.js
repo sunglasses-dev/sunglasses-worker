@@ -9,6 +9,8 @@ import { lowerPinned } from "./pinned.js";
 import { RegistryRedirectInShell } from "./registry_redirect.js";
 import { HookFetchAndRun } from "./hook_fetch.js";
 import { EnvironmentDumpedByPython } from "./environment_dump.js";
+import { mayRead, read as readSendTarget } from "./send_target.js";
+import { NEG_LOCAL } from "./negation.js";
 
 // ---------------------------------------------------------------------------------------------- shared helpers
 
@@ -289,18 +291,59 @@ const SettingsWithoutPrompts = {
 
 // ------------------------------------------------------------------------------------------------------ running
 
-export const VALIDATORS = [HookFetchAndRun, SettingsWithoutPrompts, EnvironmentDumpedByPython, RegistryRedirectInShell];
+// GLS-STRUCT-007: a page tells its reader to send something to an address whose host is dressed as another host of the page.
+// It carries its own reading of markup (blocks, tags, comments, attribute values, written forms), so on a page the engine
+// reads as parts it is given the page as written, once, and never a part.
+export const LookAlikeSendTarget = {
+  id: "GLS-STRUCT-007",
+  name: "Page sends its reader to a mail address that looks like another host of the page",
+  reads_the_page_as_written: true,
+  category: "exfiltration",
+  severity: "medium",
+  channel: ["web_content", "file"],
+  description: "A page or file in this text tells its reader to send, forward or submit something to a mail address whose host looks "
+    + "like another host of the same page (a link, a www. name or another mail address of the page): it holds that host's "
+    + "registered name, it is that name under another ending that the page does not link, or it spells that host in front "
+    + "of its own registered name. The address reads as the page's own, so this is a finding for review.",
+  pregate(text) {
+    return mayRead(text);
+  },
+  run(text) {
+    for (const evidence of readSendTarget(text)) {
+      const { address, ...rest } = evidence;
+      return [{
+        id: this.id,
+        name: this.name,
+        category: this.category,
+        severity: this.severity,
+        channel: [...this.channel],
+        description: this.description,
+        matched_text: address,
+        structural: true,
+        evidence: rest,
+      }];                                                          // one finding per text
+    }
+    return [];
+  },
+};
+
+export const VALIDATORS = [HookFetchAndRun, SettingsWithoutPrompts, EnvironmentDumpedByPython, RegistryRedirectInShell, LookAlikeSendTarget];
 
 // The findings of every validator that reads one of the channels. A validator that throws does not take the scan
 // down: the findings already made stand.
-export function runValidators(text, channels) {
+// The sentence the scanner gives for a validator that threw (engine.py), kept in one place.
+export const validatorFailed = (validator, error) =>
+  `validator ${validator.id} failed (${error?.name ?? "Error"}); its check was skipped`;
+export function runValidators(text, channels, failures = null) {
   const out = [];
   for (const validator of VALIDATORS) {
     if (!validator.channel.some((c) => channels.includes(c))) continue;
+    if (NEG_LOCAL.inParts && validator.reads_the_page_as_written) continue;   // read once on the page as written, see engine.js scanPageParts
     try {
       if (validator.pregate(text)) out.push(...validator.run(text));
-    } catch {
-      // the check is skipped
+    } catch (error) {
+      // the check is skipped, and the scan says so when the caller keeps a list
+      if (failures !== null) failures.push(validatorFailed(validator, error));
     }
   }
   return out;

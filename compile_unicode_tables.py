@@ -52,6 +52,8 @@ def main():
         ("N", lambda cp: cat(cp)[0] == "N"),
         ("Nd", lambda cp: cat(cp) == "Nd"),
         ("M", lambda cp: cat(cp)[0] == "M"),
+        ("Mn", lambda cp: cat(cp) == "Mn"),                       # the nonspacing marks a text fold drops (_send_target)
+        ("Digit", lambda cp: not 0xD800 <= cp <= 0xDFFF and chr(cp).isdigit()),   # str.isdigit
         ("C", lambda cp: cat(cp)[0] == "C"),
         ("Z", lambda cp: cat(cp)[0] == "Z"),
         ("XID_Start", xid_start),

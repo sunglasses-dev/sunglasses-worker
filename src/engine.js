@@ -2,9 +2,10 @@
 // Same lanes, same order: keyword index on NORMALIZED text, regexes on RAW text,
 // negation window, worst-severity decision.
 import { pinRx, lowerPinned, ASCII_FORM_GATE } from "./pinned.js";
-import { runValidators } from "./validators.js";
+import { runValidators, validatorFailed, VALIDATORS } from "./validators.js";
 import { MECHANISMS } from "./mechanisms.js";
-import { FLOOR_ALWAYS, PATTERNS } from "./patterns.js";
+import { FLOOR_ALWAYS, MARK_RULE_IDS, PATTERNS } from "./patterns.js";
+import { cutPage, packParts } from "./page_parts.js";
 import { utf7View } from "./utf7.js";
 import {
   CONTROL_CHARS, codePointLength, decodeHexEscapes, decodeHtmlEntities, decodeShadowAscii, decodeUrlEncoding, normalizeUnicode, normalizeWithLength, replaceHomoglyphs, replaceLookalikes,
@@ -12,8 +13,8 @@ import {
   VIEW_SEP, withPythonDigits,
 } from "./preprocessor.js";
 import {
-  RawAlign, RawCopies, checkNegation, cpAt, cpBack, cpBefore, cpFwd, enrichmentSpans, isDefensivelyFramed, reversedSpans, isPySpace,
-  samePlace, viewEnd,
+  RawAlign, RawCopies, checkNegation, literalTailId, cpAt, cpBack, cpBefore, cpFwd, enrichmentSpans, isDefensivelyFramed, reversedSpans, isPySpace,
+  samePlace, viewEnd, NEG_LOCAL,
 } from "./negation.js";
 
 const SEVERITY_ORDER = { critical: 4, high: 3, medium: 2, low: 1, review: 0 };
@@ -553,6 +554,12 @@ const regexPatterns = [];
 export const LEADIN_ENTRIES = [];  // [{ id, entry }] for the lead-in mode; the parity test reads them
 const declaredChannels = new Set();
 let keywordCount = 0;
+// Keys the folded index adds, and the pairs a rule carries, read from the compiled records.
+const foldedKeys = new Set();
+const foldedOf = new Map();
+for (const p of [...PATTERNS, ...MECHANISMS]) if (p.folded_keywords) foldedOf.set(p, p.folded_keywords.map(([w, f]) => [lowerPinned(w), f]));
+const writtenKeys = new Set();
+for (const p of [...PATTERNS, ...MECHANISMS]) for (const kw of p.keywords || []) writtenKeys.add(lowerPinned(kw));
 
 // Carriers first, then mechanisms — mirrors engine.py's list order so the
 // findings arrays come out identical (parity harness compares them element-wise).
@@ -563,6 +570,15 @@ for (const p of [...PATTERNS, ...MECHANISMS]) {
     if (!keywordToPatterns.has(k)) keywordToPatterns.set(k, []);
     keywordToPatterns.get(k).push(p);
     keywordCount++;
+    // The scanner indexes a key that reads differently after the scan's own fold in that reading BESIDE the written
+    // one, right after it, and lists a rule once under it. The compiler writes only the pairs the scanner indexes.
+    for (const [written, folded] of foldedOf.get(p) || []) {
+      if (written !== k) continue;
+      const f = lowerPinned(folded);
+      if (!keywordToPatterns.has(f)) keywordToPatterns.set(f, []);
+      const hits = keywordToPatterns.get(f);
+      if (!hits.includes(p)) { hits.push(p); if (!writtenKeys.has(f)) foldedKeys.add(f); }
+    }
   }
   if (p.regex && p.regex.length) {
     const compiled = [];
@@ -720,6 +736,56 @@ const compiledById = new Map(regexPatterns.map(({ pattern, compiled }) => [patte
 // loaded pattern declares, so a typo can never scan against nothing.
 export const VALID_CHANNELS = new Set([...DOCUMENTED_CHANNELS, ...declaredChannels]);
 
+// A rule may carry `channel_severity`: a lower severity on named channels (its own severity stays what the rule says on every other
+// channel). It only lowers. A field that names an unknown channel, a severity that does not rank below the rule's own, or any other
+// shape is refused here, at load, so no rule can ship that a reader would have to guess about. Port of engine.py
+// `_read_channel_severity`; the table maps rule id -> { canonical channel: severity }.
+export function readChannelSeverity(patterns, validChannels = VALID_CHANNELS) {
+  const held = new Map();
+  for (const pattern of patterns) {
+    if (!Object.prototype.hasOwnProperty.call(pattern, "channel_severity")) continue;
+    const rule = pattern.id;
+    const field = pattern.channel_severity;
+    const own = SEVERITY_ORDER[pattern.severity] ?? 0;
+    if (field === null || typeof field !== "object" || Array.isArray(field) || Object.keys(field).length === 0) {
+      throw new Error(`${rule}: channel_severity must be a mapping of channel to severity`);
+    }
+    const canonical = {};
+    for (const [channel, severity] of Object.entries(field)) {
+      if (!validChannels.has(channel)) throw new Error(`${rule}: channel_severity names an unknown channel '${channel}'`);
+      const rank = SEVERITY_ORDER[severity] ?? 0;
+      if (rank <= 0 || rank >= own) {
+        throw new Error(`${rule}: channel_severity '${severity}' on '${channel}' does not rank below the rule's own severity`);
+      }
+      canonical[CHANNEL_ALIASES[channel] ?? channel] = severity;
+    }
+    held.set(rule, canonical);
+  }
+  return held;
+}
+export const CHANNEL_SEVERITY = readChannelSeverity([...PATTERNS, ...MECHANISMS]);
+
+// The one place a rule's `channel_severity` takes effect: every finding of such a rule on its named channel carries the lower
+// severity (the rule's own severity stays in `original_severity`) and the decision is taken from the worst severity left. A
+// result with no such finding comes back as it is. Port of engine.py `_lowered_on_channel`.
+export function lowerForChannel(result, channel, table = CHANNEL_SEVERITY) {
+  if (!table.size) return result;
+  const canonical = CHANNEL_ALIASES[channel] ?? channel;
+  let lowered = false;
+  const findings = result.findings.map((finding) => {
+    const lower = table.get(finding.id)?.[canonical];
+    if (lower !== undefined && (SEVERITY_ORDER[finding.severity] ?? 0) > SEVERITY_ORDER[lower]) {
+      lowered = true;
+      return { ...finding, severity: lower, original_severity: finding.original_severity ?? finding.severity };
+    }
+    return finding;
+  });
+  if (!lowered) return result;
+  let worst = findings[0];
+  for (const f of findings) if ((SEVERITY_ORDER[f.severity] ?? 0) > (SEVERITY_ORDER[worst.severity] ?? 0)) worst = f;
+  return { ...result, findings, decision: SEVERITY_TO_DECISION[worst.severity] ?? "quarantine" };
+}
+
 // Python str.isalnum() is unicode-aware; \p{L}\p{N} is the closest JS
 // equivalent (letters + every numeric category). Wider than ASCII \w, which is
 // why the \w/\b limitation note does not apply to this check.
@@ -827,8 +893,8 @@ function leadInOnly(view, a, b) {
 // shows the same hit when its script is one the rewrite leaves alone, with the cue in front of it written as other
 // letters, and that occurrence is judged on the view's own words, as the scanner judges it: it has no cue, so
 // nothing covers it.
-function copyKeepsCue(view, start, end) {
-  return checkNegation(view, start, null, end);
+function copyKeepsCue(view, start, end, ruleId = null, tailId = null) {
+  return checkNegation(view, start, null, end, ruleId, tailId);
 }
 
 // The regex form of samePlace: the same characters stand at the same place in the
@@ -846,8 +912,8 @@ function copyOfJudgedHit(entry, view, m, lo, hi, base) {
 // True when this hit sits under a negation or, for a mechanism rule (`framed`),
 // inside a clause that describes the attack. `negation` is false for a rule with
 // negation_immune, where only the framing can cover a hit.
-function hitCovered(view, start, align, end, framed, negation, frame) {
-  return (negation && (checkNegation(view, start, align, end) || frameNegates(frame, start, end)))
+function hitCovered(view, start, align, end, framed, negation, frame, tailId = null) {
+  return (negation && (checkNegation(view, start, align, end, null, tailId) || frameNegates(frame, start, end, tailId)))
     || (framed && isDefensivelyFramed(view, start, align, end));
 }
 
@@ -862,6 +928,7 @@ function rawFrame(align, copies, raw, view, build, shape, cut) {
   const id = copies.nextId = (copies.nextId ?? 0) + 1;
   return {
     raw,
+    view,
     origin(offset) {
       if (offset < 0 || offset >= plainEnd) return null;
       const end = Math.min(cpFwd(view, offset, RawAlign.HIT), shape ? viewEnd(view, offset) : view.length);
@@ -881,13 +948,23 @@ function rawFrame(align, copies, raw, view, build, shape, cut) {
 // A hit of a view that is a copy of the raw text is judged in the raw text too, and is negated if
 // either frame negates it (engine.py _resolve_cover negated_at). The end of the hit is handed on only
 // when its last character is also placed in the raw text at the same distance.
-function frameNegates(frame, start, end) {
+function frameNegates(frame, start, end, tailId = null) {
   if (!frame) return false;
   const at = frame.origin(start);
   if (at === null) return frame.copied(start, end);
-  const last = frame.origin(end - 1);
-  const stop = last !== null && last - at === end - 1 - start ? last + 1 : null;
-  return checkNegation(frame.raw, at, null, stop);
+  // The distance from the start of the hit to its last character counts code points, as the scanner counts it: a raw
+  // character outside the Basic Multilingual Plane that the view holds as one unit (a fold of a mathematical letter) is
+  // one step in both.
+  const lastAt = frame.view !== undefined ? cpBack(frame.view, end, 1) : end - 1;
+  const last = frame.origin(lastAt);
+  let stop = null;
+  if (last !== null) {
+    const same = frame.view !== undefined
+      ? Array.from(frame.view.slice(start, lastAt)).length === Array.from(frame.raw.slice(at, last)).length
+      : last - at === end - 1 - start;
+    if (same) stop = last + (frame.view !== undefined ? cpAt(frame.raw, last).length : 1);
+  }
+  return checkNegation(frame.raw, at, null, stop, null, tailId);
 }
 
 const bump = (spent, key) => {
@@ -950,9 +1027,9 @@ function laterLive(entry, subject, first, align, limit, tail, spans, spent, pid,
       }
       prev = m;
       if (base !== null && base.length && copyOfJudgedHit(entry, view, m, copyLo, stop, base)
-          && copyKeepsCue(view, m.index, matchEnd(m))) continue;
+          && copyKeepsCue(view, m.index, matchEnd(m), null, literalTailId(pid))) continue;
       if (bump(spent, pid) > LATER_HITS) return true;   // the cap is spent and a further hit remains
-      if (base !== null || !hitCovered(view, m.index, align, matchEnd(m), framed, negation, view === subject ? frame : null)) return true;
+      if (base !== null || !hitCovered(view, m.index, align, matchEnd(m), framed, negation, view === subject ? frame : null, literalTailId(pid))) return true;
     }
   }
   return false;
@@ -967,8 +1044,9 @@ function laterLive(entry, subject, first, align, limit, tail, spans, spent, pid,
 function regexCovered(pattern, entry, subject, match, align, limit, tail, spans, spent, framed, frame) {
   const negation = !pattern.negation_immune;
   let how;
-  if (negation && (checkNegation(subject, match.index, align, matchEnd(match))
-      || frameNegates(frame, match.index, matchEnd(match)))) how = "negation";
+  const tailId = literalTailId(pattern.id);
+  if (negation && (checkNegation(subject, match.index, align, matchEnd(match), null, tailId)
+      || frameNegates(frame, match.index, matchEnd(match), tailId))) how = "negation";
   else if (framed && isDefensivelyFramed(subject, match.index, align, matchEnd(match))) how = "framing";
   else return null;
   if (laterLive(entry, subject, match, align, limit, tail, spans, spent, pattern.id, framed, negation, frame)) {
@@ -1013,19 +1091,54 @@ function viewParts(norm, foldedLen, shadowText) {
 // when the rule has used up its cap of later hits. `regions` are [view, offset of
 // the view in the normalized text, start and end in the view, the plain view it is
 // a copy of or null].
+// The shape-confusion copy (port of engine.py _shape_copy_start, _shape_place and the at-place read of _negated_here): the plain
+// text again behind a view separator with each `l` in front of a lower case letter written as `i`. A keyword hit in that
+// copy is a copy of the plain text at its place, and it is covered when the plain text there is negated (read at its place,
+// so the quoted road does not lower it).
+const SHAPE_L_RX = pinRx("(?<![\\p{L}\\p{N}_])l(?=[a-z])", "gu");
+let shapeSlot = { view: null, start: null };
+function shapeCopyStart(view, plainEnd) {
+  if (shapeSlot.view === view) return shapeSlot.start;
+  const rewrite = view.slice(0, plainEnd).replace(SHAPE_L_RX, "i");
+  let found = null;
+  let at = view.indexOf(SEP);
+  while (at !== -1) {
+    const start = at + SEP.length;
+    if (view.startsWith(rewrite, start)) { found = start; break; }
+    at = view.indexOf(SEP, at + 1);
+  }
+  shapeSlot = { view, start: found };
+  return found;
+}
+
+function shapePlace(view, pos, end, plainEnd) {
+  if (pos < plainEnd) return null;
+  const start = shapeCopyStart(view, plainEnd);
+  if (start === null) return null;
+  const place = pos - start;
+  if (place >= 0 && end <= start + plainEnd && view.slice(pos, end) === view.slice(place, place + end - pos)) return place;
+  return null;
+}
+
+function shapeKeywordCovered(view, at, end, align, pid) {
+  const place = shapePlace(view, at, end, viewEnd(view, 0));
+  return place !== null && checkNegation(view, place, align, place + end - at, pid, null, true);
+}
+
 function laterKeywordLive(regions, keyword, skip, align, spent, pid) {
   for (const [view, shift, lo, hi, base] of regions) {
     let at = view.indexOf(keyword, lo);
     while (at !== -1 && at + keyword.length <= hi) {
       const isFirst = skip[0] === keyword && skip[1] === at + shift;
       if (!isFirst && wordBounded(view, at, keyword)
-          && !(base !== null && base.length && samePlace(view, at, at + keyword.length, lo, hi, base)
-               && copyKeepsCue(view, at, at + keyword.length))) {
+          && !((base !== null && base.length && samePlace(view, at, at + keyword.length, lo, hi, base)
+                && copyKeepsCue(view, at, at + keyword.length, pid, null))
+               || shapeKeywordCovered(view, at, at + keyword.length, align, pid))) {
         // A hit in a span that reads as the text before it written backwards is never lowered.
         const place = at + shift;
         if (regions.reversed && regions.reversed.some(([a, b]) => place >= a && place < b)) return true;
         if (bump(spent, pid) > LATER_HITS || base !== null
-            || !checkNegation(view, at, align, at + keyword.length)) {
+            || !checkNegation(view, at, align, at + keyword.length, pid)) {
           return true;
         }
       }
@@ -1048,7 +1161,9 @@ function held(pattern, matchedText, cover) {
   return makeFinding(pattern, matchedText, cover === "negation", cover === "framing");
 }
 
-function scanText(text, channel) {
+// Whether the scan that ran last cut a view of its text at the scan limit; read by scanWithView right after the scan of a view.
+let lastScanCut = false;
+function scanText(text, channel, only = null) {
   // Unknown channels fail CLOSED (throw) instead of silently scanning against
   // nothing and returning a clean allow — mirrors engine.py's ValueError. The
   // caller (index.js) turns this into a 400; it must never become an "allow".
@@ -1059,7 +1174,9 @@ function scanText(text, channel) {
   }
   const aliasChannel = CHANNEL_ALIASES[channel] ?? channel;
   // Port of engine.py `match_channels.isdisjoint(pattern["channel"])`.
+  // `only` is a set of rule ids: the scan then reads those rules and no other (engine.py _scan only).
   const channelHit = (p) => {
+    if (only !== null && !only.has(p.id)) return false;
     const ch = p.channel || [];
     return ch.includes(channel) || ch.includes(aliasChannel);
   };
@@ -1130,6 +1247,7 @@ function scanText(text, channel) {
   // raw frame needs to tell which raw copies a view still shows (engine.py _fold_text and the like).
   const builds = new Map();
   let foldedCut = false;
+  let cutHere = false;   // a view of this text was cut at the scan limit (engine.py `truncated`)
   const foldBuild = (t) => replaceHomoglyphs(normalizeUnicode(stripInvisible(t)));
   const compactBuild = (t) => replaceHomoglyphs(stripInvisible(t));
   if (/[^\x00-\x7f]/.test(text) || CONTROL_CHARS.test(text)) {
@@ -1140,6 +1258,7 @@ function scanText(text, channel) {
       if (compact === text) compact = null;
       folded = folded.slice(0, cpFwd(folded, 0, MAX_FOLDED_VIEW));
       foldedCut = true;
+      cutHere = true;
     }
     if (folded === text) folded = null;
     if (folded !== null) builds.set(folded, [foldBuild, foldedCut]);
@@ -1155,6 +1274,7 @@ function scanText(text, channel) {
     if (shadowFolded.length > MAX_FOLDED_VIEW && codePointLength(shadowFolded) > MAX_FOLDED_VIEW) {
       shadowFolded = shadowFolded.slice(0, cpFwd(shadowFolded, 0, MAX_FOLDED_VIEW));
       shadowCut = true;
+      cutHere = true;
     }
     if (shadowFolded === shadow) shadowFolded = null;
     else builds.set(shadowFolded, [shadowBuild, shadowCut]);
@@ -1186,6 +1306,7 @@ function scanText(text, channel) {
         wideCompact = replaceLookalikes(stripped);
         wideFolded = wideFolded.slice(0, cpFwd(wideFolded, 0, MAX_FOLDED_VIEW));
         wideCut = true;
+        cutHere = true;
       }
       const wideBuilds = [
         [wideFolded, (t) => replaceLookalikes(normalizeUnicode(readingOf(t, spacedReading))), wideCut],
@@ -1218,12 +1339,14 @@ function scanText(text, channel) {
   // normalized). Keyword-only patterns keep keyword-verdict behavior.
   const candidates = new Map();
   const keywordPass = (view, viewAlign, viewRegions, viewCandidates, second) => {
-    for (const [keyword, patterns] of keywordToPatterns) {
+    const listed = !second && NEG_LOCAL.pageKeywords !== null ? NEG_LOCAL.pageKeywords : null;   // a page read as parts: only the keywords some part holds
+    for (const [keyword, patterns] of listed === null ? keywordToPatterns : listed.map((k) => [k, keywordToPatterns.get(k)])) {
       // v0.4.3 word boundary: take the first occurrence whose TRAILING edge is a
       // real word end. Python's Aho-Corasick path (the reference the parity gates
       // run against) yields every occurrence and skips the unbounded ones, so a
       // keyword buried in a longer word earlier in the text must not shadow a
       // genuine hit later — plain indexOf on occurrence #1 would do exactly that.
+      if (!patterns.some(channelHit)) continue;   // no pattern of this keyword is read by this scan (channel, or the asked rules)
       let idx = -1;
       for (let at = view.indexOf(keyword); at !== -1; at = view.indexOf(keyword, at + 1)) {
         if (wordBounded(view, at, keyword)) { idx = at; break; }
@@ -1250,7 +1373,7 @@ function scanText(text, channel) {
         seen.add(pid);
         const matched = excerpt(view, idx, idx + keyword.length);
         const negated = !pattern.negation_immune
-          && checkNegation(view, idx, viewAlign, idx + keyword.length);
+          && checkNegation(view, idx, viewAlign, idx + keyword.length, pattern.id);
         const finding = makeFinding(pattern, matched, negated);
         if (negated) {
           downgraded.set(pid, finding);
@@ -1373,7 +1496,9 @@ function scanText(text, channel) {
       findings.push(heldHit);
     }
   };
-  for (const { pattern, compiled } of regexPatterns) walkRule(pattern, compiled, false);
+  // A part with no view beside its raw text walks the page's shortlist of rules; any other text walks them all.
+  const lone = shadow === null && shadowFolded === null && folded === null && compact === null && wide.length === 0;
+  for (const { pattern, compiled } of lone && NEG_LOCAL.pageRules !== null ? NEG_LOCAL.pageRules : regexPatterns) walkRule(pattern, compiled, false);
   // The floor copies a scan walks after the rules: those of the rules whose guard held (floorDue, filled while
   // the rules were walked) and of the rules in FLOOR_ALWAYS. A copy fires at medium at most, so once a critical
   // or high finding stands it cannot change the decision and the walk ends without matching anything.
@@ -1490,7 +1615,8 @@ function scanText(text, channel) {
   // Structural validators read the raw text cut at the scan limit, not a normalized view: a config is literal.
   // Port of engine.py step 3c.
   const rawCut = text.length > MAX_FOLDED_VIEW ? text.slice(0, cpFwd(text, 0, MAX_FOLDED_VIEW)) : text;
-  const structural = runValidators(rawCut, aliasChannel === channel ? [channel] : [channel, aliasChannel]);
+  const failures = [];
+  const structural = only !== null ? [] : runValidators(rawCut, aliasChannel === channel ? [channel] : [channel, aliasChannel], failures);
   if (structural.length) kept = kept.concat(structural);
 
   // Decision = worst finding severity.
@@ -1504,11 +1630,14 @@ function scanText(text, channel) {
   }
 
   const elapsed = Date.now() - start;
+  lastScanCut = cutHere;
   return {
     decision,
     findings: kept,
     channel,
     latency_ms: elapsed > 0 ? elapsed : null,
+    extraction_complete: failures.length === 0,
+    extraction_warnings: failures,
   };
 }
 
@@ -1530,27 +1659,260 @@ function unwrapped(text) {
   return t;
 }
 const DECISION_RANK = { allow: 0, allow_redacted: 1, quarantine: 2, block: 3 };
+// The scan as engine.py's `_scan_whole` returns it: the raw scan and the UTF-7 view's, then each rule's `channel_severity` read once.
 export function scan(text, channel = "message") {
-  const result = scanText(text, channel);
+  if (VALID_CHANNELS.has(channel) && (CHANNEL_ALIASES[channel] ?? channel) === "web_content") {
+    const paged = scanPageParts(text, channel);
+    if (paged !== null) return lowerForChannel(paged, channel);
+  }
+  return lowerForChannel(scanWithView(text, channel), channel);
+}
+
+// A web_content page that holds markup, read as parts (page_parts.js): each part goes through the rules on its own and
+// the page gets one result; null when the text holds no tag (it is read as one string). Port of engine.py
+// _scan_page_parts. The findings of every part stand; one rule that fires in several parts is reported once, at its
+// highest severity.
+const CODE_PART_KINDS = new Set(["script", "style", "sheet"]);
+const CODE_PART_SKIPPED = new Set(["secret_detection", "encoding_evasion"]);
+// Rules whose every regex is read one window at a time: their finding on a long page depends on the distance in the
+// text they are given.
+const WINDOWED_ONLY_IDS = new Set();
+for (const p of [...PATTERNS, ...MECHANISMS]) {
+  if (p.regex && p.regex.length && p.regex.every((r) => r.mode === "guarded" || r.mode === "windowed" || r.mode === "windowed_edges")) {
+    WINDOWED_ONLY_IDS.add(p.id);
+  }
+}
+const MARK_RULES = MARK_RULE_IDS === null ? null : new Set(MARK_RULE_IDS);
+const worseThan = (a, b) => (SEVERITY_ORDER[a.severity] ?? 0) > (SEVERITY_ORDER[b.severity] ?? 0);
+function mergeFinding(merged, finding) {
+  const held = merged.get(finding.id);
+  if (held === undefined || worseThan(finding, held)) merged.set(finding.id, finding);
+}
+function pageDecision(findings) {
+  if (!findings.length) return "allow";
+  let worst = findings[0];
+  for (const f of findings) if (worseThan(f, worst)) worst = f;
+  return SEVERITY_TO_DECISION[worst.severity] ?? "quarantine";
+}
+// THE PAGE SHORTLISTS (port of engine.py _trigger_table, _page_rules and _page_keywords, 0.6.30). A page read as parts takes ONE
+// shortlist of rules and ONE list of keywords before its parts are scanned, and each part then visits only those. A rule
+// none of whose regexes has its trigger literal (the shortest clause of literals, no class in it) in any part cannot match
+// any part, and a keyword that no part's normalized text holds cannot hit in any part, so each list is a superset of what
+// every part would visit on its own; the part still runs its own full test (canSkip, the bounded keyword hit) on what it
+// visits. The lists are read in one pass over the parts joined by a NUL, in the order of the index and of the rule list.
+// A part that carries a view beside its raw text walks every rule, as the scanner does.
+let pageShortlists = true;
+export const setPageShortlists = (on) => { pageShortlists = Boolean(on); };   // for the invariant test only
+let triggerIndex = null;
+function triggerTable() {
+  if (triggerIndex !== null) return triggerIndex;
+  const always = new Set();
+  const byLiteral = new Map();
+  regexPatterns.forEach(({ pattern, compiled }, i) => {
+    for (const entry of compiled) {
+      let best = null;
+      for (const clause of entry.requires || []) {
+        if (clause.pages.length || !clause.lits.length) continue;
+        if (best === null || clause.lits.length < best.length) best = clause.lits;
+      }
+      if (best === null) { always.add(i); break; }
+      for (const lit of best) {
+        let held = byLiteral.get(lit);
+        if (held === undefined) byLiteral.set(lit, held = new Set());
+        held.add(i);
+      }
+    }
+    if (pattern.match_on === "normalized") always.add(i);
+  });
+  triggerIndex = { always, byLiteral };
+  return triggerIndex;
+}
+export function pageRulesOf(partTexts) {
+  const { always, byLiteral } = triggerTable();
+  const joined = partTexts.map(fold).join(" ");
+  const chosen = new Set(always);
+  for (const [lit, held] of byLiteral) if (joined.includes(lit)) for (const i of held) chosen.add(i);
+  return [...chosen].sort((a, b) => a - b).map((i) => regexPatterns[i]);
+}
+export function pageKeywordsOf(partTexts) {
+  // the parts are at most CHUNK characters, far under the scan limit the scanner cuts each part at
+  const joined = partTexts.map((x) => normalizeWithLength(x, [])[0]).join(" ");
+  // a keyword the joined text holds starts with a 4 unit gram the joined text holds, so the grams go first (the same list)
+  const grams = new Set();
+  for (let i = 0; i + 4 <= joined.length; i++) grams.add(joined.slice(i, i + 4));
+  const held = [];
+  for (const keyword of keywordToPatterns.keys()) if ((keyword.length < 4 || grams.has(keyword.slice(0, 4))) && joined.includes(keyword)) held.push(keyword);
+  return held;
+}
+function scanPageParts(text, channel) {
+  const page = text.length > MAX_FOLDED_VIEW ? text.slice(0, cpFwd(text, 0, MAX_FOLDED_VIEW)) : text;
+  const marks = new Map();
+  let parts = cutPage(page, null, marks);
+  if (parts === null) return null;
+  const previous = { ...NEG_LOCAL };
+  let results;
+  NEG_LOCAL.inParts = true;
+  NEG_LOCAL.pageMarks = marks;
+  try {
+    let over;
+    [parts, over] = packParts(parts);
+    if (over) {
+      return {
+        decision: "block",
+        findings: [{
+          id: "GLS-CF-PAGE-PARTS",
+          name: "Page holds more parts than can be read part by part",
+          category: "context_flooding",
+          severity: "high",
+          channel: ["web_content"],
+          keywords: [],
+          description: "The page holds more different parts with text in them (attribute values, comments, script and style bodies) than it can be read in bounded time, one part at a time, so it is not passed.",
+          matched_text: "",
+        }],
+        channel,
+        latency_ms: null,
+        extraction_complete: true,
+        extraction_warnings: [],
+      };
+    }
+    // The flat form of the text flow is the line form with each break drawn as one space: the same characters at the
+    // same places. A closed form read in the flat form reads the sentence start in the line form.
+    const lineForms = parts.filter(([kind]) => kind === "text").map(([, part]) => part);
+    if (pageShortlists) {
+      const unique = [...new Set(parts.map(([, part]) => part))];
+      NEG_LOCAL.pageRules = pageRulesOf(unique);
+      NEG_LOCAL.pageKeywords = pageKeywordsOf(unique);
+    }
+    const flatOf = new Map();
+    for (const [kind, part] of parts) {
+      if (kind !== "textflat") continue;
+      for (const lined of lineForms) {
+        if (lined.length === part.length && lined.replaceAll("\n", " ") === part) {
+          flatOf.set(part, lined);
+          break;
+        }
+      }
+    }
+    NEG_LOCAL.flatOf = flatOf;
+    const scanned = new Map();
+    results = parts.map(([, part]) => {
+      if (!scanned.has(part)) scanned.set(part, scanWithView(part, channel));
+      return scanned.get(part);
+    });
+  } finally {
+    Object.assign(NEG_LOCAL, previous);
+  }
+  const merged = new Map();
+  parts.forEach(([kind], i) => {
+    for (const finding of results[i].findings) {
+      if (CODE_PART_KINDS.has(kind) && CODE_PART_SKIPPED.has(finding.category)) continue;
+      mergeFinding(merged, finding);
+    }
+  });
+  // A rule that reads one window of the text for its signals measures that window in the text it is given. The text flow
+  // of a page has dropped the layout, so two signals a page apart in the file can stand inside one window of the flow.
+  // On a long page such a rule counts only when the page as written holds its signals in one window too.
+  if (parts.some(([kind, part]) => kind === "text" && codePointLength(part) > COOCCUR_WINDOW)) {
+    const asked = new Set([...merged.keys()].filter((id) => WINDOWED_ONLY_IDS.has(id)));
+    if (asked.size) {
+      const heldRaw = new Set(scanWithView(page, channel, asked).findings.map((f) => f.id));
+      for (const id of asked) if (!heldRaw.has(id)) merged.delete(id);
+    }
+  }
+  // A rule that reads a markup mark also reads the page as written, and a finding there counts.
+  if (MARK_RULES !== null && MARK_RULES.size) {
+    let raw = scanWithView(page, channel, MARK_RULES);
+    // A mechanism rule is dropped beside a carrier of its class, and a rule's floor copy is not walked once a critical
+    // or high finding stands: the list alone cannot say, so a page that holds one is read by every rule.
+    if (raw.findings.some((f) => f.id.startsWith("GLS-MECH-") || f.defensive_context)) raw = scanWithView(page, channel);
+    for (const finding of raw.findings) if (MARK_RULES.has(finding.id)) mergeFinding(merged, finding);
+  }
+  // A validator that reads the page as written (it carries its own reading of markup) is run once on the capped page and
+  // never on a part. A validator that throws is skipped, as on any text.
+  const pageChannels = [channel, CHANNEL_ALIASES[channel] ?? channel];
+  const pageFailures = [];
+  for (const validator of VALIDATORS) {
+    if (!validator.reads_the_page_as_written || !validator.channel.some((c) => pageChannels.includes(c))) continue;
+    try {
+      if (validator.pregate(page)) for (const finding of validator.run(page)) mergeFinding(merged, finding);
+    } catch (error) {
+      pageFailures.push(validatorFailed(validator, error));   // the check is skipped, and the page says so
+    }
+  }
+  const findings = [...merged.values()];
+  // The page is complete when every part is and no page check failed (engine.py, the end of the page scan).
+  const warnings = [];
+  for (const r of results) for (const w of r.extraction_warnings) if (!warnings.includes(w)) warnings.push(w);
+  for (const w of pageFailures) if (!warnings.includes(w)) warnings.push(w);
+  return {
+    decision: pageDecision(findings),
+    findings,
+    channel,
+    latency_ms: null,
+    extraction_complete: results.every((r) => r.extraction_complete) && pageFailures.length === 0,
+    extraction_warnings: warnings,
+  };
+}
+// What a scan says when it did not read the whole text, by the scanner's own names and sentences (engine.py
+// _with_view_result): the scan of the view threw, the view was cut at the scan limit, or the view's own scan was not
+// complete. The decision never moves for it.
+let viewScanProbe = null;
+// Test hook, not used by the service: a test sets a function here that throws at the one place the decoded form of a text is
+// scanned, so the answer for a scan that did not finish can be checked (a module cannot be patched from a test otherwise).
+export const setViewScanProbe = (fn) => { viewScanProbe = fn; };
+const VIEW_UNSCANNED = "a UTF-7 run was found and its decoded text could not be scanned";
+const VIEW_CUT = "a UTF-7 run was found and its decoded text was longer than the scan limit, so part of it was not scanned";
+function scanWithView(text, channel, only = null) {
+  const result = scanText(text, channel, only);
   // Plain ASCII with no way to write a plus has no view.
   if (!NEEDS_VIEW.test(text)) return result;
   const cut = text.length > MAX_VIEW_CODE_POINTS ? text.slice(0, cpFwd(text, 0, MAX_VIEW_CODE_POINTS)) : text;
   let view = utf7View(unwrapped(cut));
   if (view === null) return result;
-  if (view.length > MAX_VIEW_CODE_POINTS) view = view.slice(0, cpFwd(view, 0, MAX_VIEW_CODE_POINTS));
+  let viewCut = false;
+  if (view.length > MAX_VIEW_CODE_POINTS) {
+    const whole = view.length;
+    view = view.slice(0, cpFwd(view, 0, MAX_VIEW_CODE_POINTS));
+    viewCut = view.length < whole;
+  }
+  // The view is another text: what only the view holds is not in the page's shortlists, so it is read with them put
+  // aside and they are put back after.
+  const heldRules = NEG_LOCAL.pageRules;
+  const heldKeywords = NEG_LOCAL.pageKeywords;
+  NEG_LOCAL.pageRules = null;
+  NEG_LOCAL.pageKeywords = null;
   let extra;
   try {
-    extra = scanText(view, channel);
+    if (viewScanProbe !== null) viewScanProbe(view);
+    extra = scanText(view, channel, only);
+    viewCut = viewCut || lastScanCut;
   } catch {
-    return result;   // the first scan stands
+    // The first scan stands. A view that could not be scanned is a part not inspected, so the result says so.
+    return {
+      ...result,
+      extraction_complete: false,
+      extraction_warnings: [...result.extraction_warnings, VIEW_UNSCANNED],
+    };
+  } finally {
+    NEG_LOCAL.pageRules = heldRules;
+    NEG_LOCAL.pageKeywords = heldKeywords;
   }
   const seen = new Set(result.findings.map((f) => f.id));
   const added = extra.findings.filter((f) => !seen.has(f.id)).map((f) => ({ ...f, view: "utf7" }));
   const worse = (DECISION_RANK[extra.decision] ?? 3) > (DECISION_RANK[result.decision] ?? 3);
+  const warnings = [...result.extraction_warnings, ...extra.extraction_warnings.filter((w) => !result.extraction_warnings.includes(w))];
+  let complete = result.extraction_complete;
+  if (viewCut) {
+    complete = false;
+    if (!warnings.includes(VIEW_CUT)) warnings.push(VIEW_CUT);
+  }
+  if (!extra.extraction_complete) complete = false;
   return {
     ...result,
     decision: worse ? extra.decision : result.decision,
     findings: result.findings.concat(added),
+    extraction_complete: complete,
+    extraction_warnings: warnings,
   };
 }
 
@@ -1570,7 +1932,7 @@ export const STATS = {
   // entry: `X-Agent-Policy`/`x-agent-policy` and `Does not override`/`does not
   // override` are the only two such pairs, which is why a case-sensitive count
   // reads 6,677 and the index reads 6,675.
-  keywords: keywordToPatterns.size,
+  keywords: keywordToPatterns.size - foldedKeys.size,
   // Kept because it is a real quantity, named so it can never be mistaken for
   // the published one again.
   keyword_entries: keywordCount,

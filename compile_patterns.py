@@ -33,6 +33,12 @@ from sunglasses.engine import SunglassesEngine  # noqa: E402
 from sunglasses.engine import (  # noqa: E402
     _GUARD_FLOOR_ALWAYS, _GUARD_FLOOR_EXTRA, _guard_floor_twin, _guard_free_source)
 from sunglasses._floor_quiet import FLOOR_QUIET_IDS, FLOOR_WINDOWED_IDS  # noqa: E402
+try:  # noqa: E402
+    # The rules that read a markup mark (0.6.29 and later): a page read as parts is also read as written for them.
+    from sunglasses.engine import _mark_rule_ids_of
+    from sunglasses.mechanisms import MECHANISM_PATTERNS
+except ImportError:  # an engine from before the parts reader has none
+    _mark_rule_ids_of = None
 from sunglasses import _prefilter  # noqa: E402
 
 # One instance, so `_anchor_refusal` is the engine's own decision rather than a
@@ -76,6 +82,33 @@ print(f"scanner version : {SCANNER_VERSION}  ref {SCANNER_REF}  sha {SCANNER_SHA
 # The engine strips these generic keywords at index-build time (FP guard);
 # baking the filter in here keeps the Worker bundle lean and behavior identical.
 DENYLIST = SunglassesEngine.KEYWORD_DENYLIST
+
+# The scanner from 0.6.29 on indexes a keyword that reads differently after the scan's own fold in its folded reading
+# BESIDE the written one (engine.py, the keyword index build). Every constant and both helpers are read from the scanner
+# here, never retyped, so the exclusions (the left-out list, the generic-word denylist, the shortest folded reading and
+# the look-alike spelling rule) are the scanner's own. A scanner without them has no folded index and emits nothing.
+FOLD_KEY_MIN = getattr(SunglassesEngine, "FOLD_KEY_MIN", None)
+FOLD_LEFT_OUT = getattr(SunglassesEngine, "FOLD_ONLY_KEYS_LEFT_OUT", frozenset())
+if FOLD_KEY_MIN is not None:
+    from sunglasses.engine import _folded_reading, _is_look_alike_spelling  # noqa: E402
+
+
+def folded_pairs(rule_id, keywords):
+    """[written key, folded reading] for each keyword of this rule the scanner indexes in a folded reading, in keyword
+    order. The static tests only: whether the rule already holds that key is decided by the engine, in the same order
+    the scanner decides it (a rule is listed once under a key)."""
+    if FOLD_KEY_MIN is None:
+        return []
+    out = []
+    for kw in keywords:
+        k = kw.lower()
+        if k in DENYLIST:
+            continue
+        f = _folded_reading(k)
+        if (f != k and len(f) >= FOLD_KEY_MIN and f not in DENYLIST and (rule_id, k) not in FOLD_LEFT_OUT
+                and not _is_look_alike_spelling(k, f)):
+            out.append([k, f])
+    return out
 
 OUT_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -908,6 +941,16 @@ def main():
         # field at all, so the Worker could only ever test them on raw text.
         if p.get("match_on"):
             entry["match_on"] = p["match_on"]
+        # A rule may carry a lower severity for the channels it names (engine.py `_read_channel_severity` / `_lowered_on_channel`).
+        # The engine reads it from the record, so the compiler carries it whole, as the source wrote it: a record without it
+        # would be served at the rule's own severity on every channel.
+        if "channel_severity" in p:
+            entry["channel_severity"] = p["channel_severity"]
+        # The folded readings the scanner indexes beside the written keys (see folded_pairs above). Carried only when
+        # there is one. They decide a hit and are never counted as keywords of the rule.
+        _fp = folded_pairs(p["id"], p.get("keywords", []))
+        if _fp:
+            entry["folded_keywords"] = _fp
         ok = True
         for rx in p.get("regex", []) or []:
             try:
@@ -1064,7 +1107,12 @@ def main():
                 # The rules whose floor copy every scan walks (engine.py _GUARD_FLOOR_ALWAYS): their negative
                 # lookahead sits where the engine cannot see it trip. Only the ones that have a copy are listed.
                 + "export const FLOOR_ALWAYS = "
-                + json.dumps(sorted(_GUARD_FLOOR_ALWAYS & floor_ids), separators=(",", ":")) + ";\n")
+                + json.dumps(sorted(_GUARD_FLOOR_ALWAYS & floor_ids), separators=(",", ":")) + ";\n"
+                # The rules whose regexes read a markup mark (engine.py _mark_rule_ids_of): null on an engine that has none.
+                + "export const MARK_RULE_IDS = "
+                + json.dumps(None if _mark_rule_ids_of is None
+                             else sorted(_mark_rule_ids_of(list(PATTERNS) + list(MECHANISM_PATTERNS))),
+                             separators=(",", ":")) + ";\n")
     with open(os.path.join(OUT_DIR, "compile_report.json"), "w") as f:
         json.dump({"total_source": len(PATTERNS), "ported": len(compiled),
                    "keyword_only": kw_only, "failed": failed,

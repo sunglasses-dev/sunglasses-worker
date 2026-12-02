@@ -242,6 +242,10 @@ gate "metadata contract" node controls/metadata_is_measured.mjs
 gate "floor contract controls" python3 controls/floor_contract_controls.py "$PRIVATE" "${WORKER}/src/patterns.js"
 # (h) THE DATED MEASURE CHECK OF STEP 5, each outcome seen red before the green is believed.
 gate "dated measure controls" python3 controls/dated_measures_controls.py
+# (i) THE NAMED KNOWN-LOWER LIST OF ENGINE PARITY, each outcome seen before the list is believed.
+gate "known lower controls" python3 controls/known_lower_controls.py
+gate "folded key controls" python3 controls/folded_keys_controls.py "$PRIVATE" src/patterns.js
+gate "folded keys engine test" node --test tests/folded_keys.test.mjs
 
 cat <<NEXT
 
