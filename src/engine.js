@@ -255,13 +255,27 @@ function matchAt(entry, text, at) {
 // SOUNDNESS COMES FROM THE DERIVATION, not from this function. A clause is
 // implied by the match, so skipping when it is absent cannot lose a finding.
 // An entry with no requirement is always run.
+// THE GATE'S LITERAL ASKS ARE KEPT FOR THE VIEW. Rules share literals, and the test below asks "is this literal in the
+// folded text" once per literal per rule: on a 99,000-character text that is thousands of substring searches for about
+// two thousand distinct literals. The answer is a pure function of the folded text and the literal, so it is kept beside
+// the view it was asked of (the view's own `pages` set is the key: one view is one scan's folded text, so the memo can
+// neither outlive a scan nor cross to another text). The answers equal the plain search's, and so does the skip decision.
+const PRESENT_IN_VIEW = new WeakMap();
+function literalPresent(folded, pages, literal) {
+  if (pages === undefined) return folded.includes(literal);
+  let seen = PRESENT_IN_VIEW.get(pages);
+  if (seen === undefined) { seen = new Map(); PRESENT_IN_VIEW.set(pages, seen); }
+  let hit = seen.get(literal);
+  if (hit === undefined) { hit = folded.includes(literal); seen.set(literal, hit); }
+  return hit;
+}
 function canSkip(entry, folded, pages) {
   const requires = entry.requires;
   if (!requires || requires.length === 0) return false;
   for (const clause of requires) {
     let present = false;
     for (const literal of clause.lits) {
-      if (folded.includes(literal)) { present = true; break; }
+      if (literalPresent(folded, pages, literal)) { present = true; break; }
     }
     // A CLASS BRANCH REQUIRES A CHARACTER, not a literal, and this is the half
     // that answers #157: a bare class under `+` carries no literal, so a clause
@@ -1173,12 +1187,15 @@ function scanText(text, channel, only = null) {
     );
   }
   const aliasChannel = CHANNEL_ALIASES[channel] ?? channel;
+  // Port of engine.py `match_channels`: the channel, its alias, and for a tool result (api_response) also tool_output.
+  const matchChannels = [...new Set([channel, aliasChannel])];
+  if (matchChannels.includes("api_response")) matchChannels.push("tool_output");
   // Port of engine.py `match_channels.isdisjoint(pattern["channel"])`.
   // `only` is a set of rule ids: the scan then reads those rules and no other (engine.py _scan only).
   const channelHit = (p) => {
     if (only !== null && !only.has(p.id)) return false;
     const ch = p.channel || [];
-    return ch.includes(channel) || ch.includes(aliasChannel);
+    return matchChannels.some((c) => ch.includes(c));
   };
 
   // NOTE: Cloudflare freezes Date.now() during synchronous execution (timing-attack
@@ -1616,7 +1633,7 @@ function scanText(text, channel, only = null) {
   // Port of engine.py step 3c.
   const rawCut = text.length > MAX_FOLDED_VIEW ? text.slice(0, cpFwd(text, 0, MAX_FOLDED_VIEW)) : text;
   const failures = [];
-  const structural = only !== null ? [] : runValidators(rawCut, aliasChannel === channel ? [channel] : [channel, aliasChannel], failures);
+  const structural = only !== null ? [] : runValidators(rawCut, matchChannels, failures);
   if (structural.length) kept = kept.concat(structural);
 
   // Decision = worst finding severity.
@@ -1831,14 +1848,32 @@ function scanPageParts(text, channel) {
   // never on a part. A validator that throws is skipped, as on any text.
   const pageChannels = [channel, CHANNEL_ALIASES[channel] ?? channel];
   const pageFailures = [];
+  // The page as written is read, and so is its decoded form: a run written in UTF-7 in any part of the page is read as the
+  // sentence it spells. The decoded page can be longer than the page, and one cut at the scan limit was not all read.
+  const pageReads = [page];
+  let pageViewCut = false;
+  if (NEEDS_VIEW.test(page)) {
+    let pageView = utf7View(unwrapped(page));
+    if (pageView !== null) {
+      if (pageView.length > MAX_VIEW_CODE_POINTS) {
+        const whole = pageView.length;
+        pageView = pageView.slice(0, cpFwd(pageView, 0, MAX_VIEW_CODE_POINTS));
+        pageViewCut = pageView.length < whole;
+      }
+      pageReads.push(pageView);
+    }
+  }
   for (const validator of VALIDATORS) {
     if (!validator.reads_the_page_as_written || !validator.channel.some((c) => pageChannels.includes(c))) continue;
     try {
-      if (validator.pregate(page)) for (const finding of validator.run(page)) mergeFinding(merged, finding);
+      for (const read of pageReads) {
+        if (validator.pregate(read)) for (const finding of validator.run(read)) mergeFinding(merged, finding);
+      }
     } catch (error) {
       pageFailures.push(validatorFailed(validator, error));   // the check is skipped, and the page says so
     }
   }
+  if (pageViewCut) pageFailures.push(VIEW_CUT);
   const findings = [...merged.values()];
   // The page is complete when every part is and no page check failed (engine.py, the end of the page scan).
   const warnings = [];
