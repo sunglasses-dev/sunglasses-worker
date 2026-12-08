@@ -46,6 +46,10 @@ on:
       - src/mechanisms.js
       - .github/workflows/source-parity.yml
 
+# Read-only by default: the job checks out and reads; nothing in it writes back, so the token carries contents: read and nothing else.
+permissions:
+  contents: read
+
 jobs:
   source-parity:
     runs-on: ubuntu-24.04

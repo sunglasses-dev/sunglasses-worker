@@ -10,6 +10,10 @@ on:
     branches: [main]
   pull_request:
 
+# Read-only by default: no step here writes to the repository, opens a comment or pushes, so the token carries contents: read and nothing else.
+permissions:
+  contents: read
+
 jobs:
   wide-parity:
     runs-on: ubuntu-24.04
