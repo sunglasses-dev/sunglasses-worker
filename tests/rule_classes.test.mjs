@@ -118,3 +118,20 @@ test("the corrected class is much shorter than the explicit one", () => {
   assert.ok(a * 10 < b, a + " against " + b);
   assert.ok(LETTER_NUMBER_BODY.length > 1000);
 });
+
+test("the right single quote is the one character outside ASCII a class rest may carry, and another one reads the tables' class", () => {
+  chooseRuleRoad();
+  assert.equal(ruleRoad(), "corrected");
+  const roadOf = (rest) => {
+    const before = { ...ruleClassCount };
+    pinRuleSource("x[\\p{L}\\p{N}" + rest + "]y", "iu");
+    return ruleClassCount.corrected > before.corrected ? "corrected" : ruleClassCount.tables > before.tables ? "tables" : "none";
+  };
+  // the listed one: corrected, as in the shipped state
+  assert.equal(roadOf("_'’-"), "corrected");
+  // a second character outside ASCII planted in the rest: the class reads the tables, whatever the character is
+  for (const planted of ["‘", "é", "ı", "K", "ß", "\u{1d400}"]) {
+    assert.equal(roadOf("_'’" + planted + "-"), "tables", "U+" + planted.codePointAt(0).toString(16) + " is not listed");
+    assert.equal(roadOf("_'" + planted + "-"), "tables", "U+" + planted.codePointAt(0).toString(16) + " alone is not listed");
+  }
+});

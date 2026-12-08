@@ -194,9 +194,11 @@ export function chooseRuleRoad(corr, forced) {
 }
 
 // One class "[...]" of a rule source, written for the road. Only the exact form the rules use is corrected: the pair
-// \p{L}\p{N} once, no other property, the rest ASCII punctuation or a space or a plain escape. Anything else reads the
-// tables' own class.
-const SAFE_REST = /^(?:[ -\/:-@\[^-`{-~]|\\[tnrfv\]\[\\\-.\/^$*+?()|{}])*$/u;
+// \p{L}\p{N} once, no other property, the rest ASCII punctuation or a space or a plain escape, or the right single quote
+// (U+2019, which is no letter or number and has no case mapping), the one character outside ASCII that the rules write
+// there. It stands alone: another character outside ASCII, or a general form of this one, reads the tables' own class,
+// because the set of such characters moves with the runtime's Unicode tables.
+const SAFE_REST = /^(?:[ -\/:-@\[^-`{-~\u2019]|\\[tnrfv\]\[\\\-.\/^$*+?()|{}])*$/u;
 const PAIR = "\\p{L}\\p{N}";
 const ASCII_PAIR = "A-Za-z0-9";
 export const ruleClassCount = { corrected: 0, tables: 0, ascii: 0 };   // classes written each way (a test reads it)

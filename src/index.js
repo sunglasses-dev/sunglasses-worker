@@ -263,7 +263,7 @@ async function route(request, env) {
         if (f.not_inspected) { files.push(f); continue; }
         const size = new TextEncoder().encode(f.text).length;
         if (spent + size > GITHUB_CAPS.REPO_BYTE_BUDGET) {
-          files.push({ path: f.path, skipped: BUDGET_REASON, not_inspected: true, bytes: f.text.length });
+          files.push({ path: f.path, skipped: BUDGET_REASON, not_inspected: true, bytes: size });
           continue;
         }
         spent += size;
@@ -280,7 +280,7 @@ async function route(request, env) {
               tier: TIER_S_SIGNATURE_IDS.has(finding.id) ? "S"
                 : TIER_B_IDS.has(finding.id) ? "B" : "A",
             })),
-            bytes: f.text.length,
+            bytes: size,
             // The scan's own word that it did not read the whole file, in the scanner's fields.
             extraction_complete: result.extraction_complete,
             extraction_warnings: result.extraction_warnings,
