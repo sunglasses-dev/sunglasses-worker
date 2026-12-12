@@ -22,6 +22,18 @@ const POLAR_PRODUCTION = "https://api.polar.sh";
 const POLAR_SANDBOX = "https://sandbox-api.polar.sh";
 const POLAR_VALIDATE_PATH = "/v1/customer-portal/license-keys/validate";
 
+// The public fingerprint of the throwaway key that signs rehearsal licences. Null until the key exists:
+// while it is null the sandbox address is refused outright. The pairing is one rule in both directions:
+// the sandbox address works ONLY with this key, and this key works ONLY with the sandbox address, so a
+// worker that holds the production seed can never sign for a test-card checkout, and the throwaway key
+// can never sign for a real one. A fingerprint is public; the key behind it is never in this repository.
+export const SANDBOX_MINT_FP = null;
+
+export function addressMatchesKey(base, keyId, sandboxFp = SANDBOX_MINT_FP) {
+  if (base === POLAR_SANDBOX) return typeof sandboxFp === "string" && keyId === sandboxFp;
+  return sandboxFp === null || keyId !== sandboxFp;
+}
+
 export function polarBase(setting) {
   if (setting === undefined || setting === null || setting === "") return POLAR_PRODUCTION;
   if (setting === POLAR_PRODUCTION || setting === POLAR_SANDBOX) return setting;
@@ -280,7 +292,7 @@ export async function licenceRoute(request, env, options = {}) {
 
 const isJson = (type) => /^application\/json\s*(;.*)?$/i.test(type || "");
 
-async function handle(request, env, { now = new Date(), fetchImpl = fetch, timeoutMs = POLAR_TIMEOUT_MS } = {}) {
+async function handle(request, env, { now = new Date(), fetchImpl = fetch, timeoutMs = POLAR_TIMEOUT_MS, sandboxFp = SANDBOX_MINT_FP } = {}) {
   if (request.method !== "POST") return refuse("not_found", 404);
 
   const ip = request.headers.get("CF-Connecting-IP") || "unknown";
@@ -308,6 +320,8 @@ async function handle(request, env, { now = new Date(), fetchImpl = fetch, timeo
   if (!minted || minted.keyId !== env.MINT_KEY_FP) {
     return refuse("not_configured", 503);
   }
+  // The address and the key that signs must be a matching pair, checked on the key the seed really makes.
+  if (!addressMatchesKey(base, minted.keyId, sandboxFp)) return refuse("not_configured", 503);
 
   const answer = await askProvider(base, key, String(env.POLAR_ORGANIZATION_ID), String(env.POLAR_BENEFIT_ID), fetchImpl, timeoutMs);
   if (answer.down) return refuse("provider_down", 503);

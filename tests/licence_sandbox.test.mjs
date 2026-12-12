@@ -6,7 +6,10 @@
 // "Production tokens don't work in the sandbox"; the validate path is the same under both servers.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 globalThis.fetch = async () => { throw new Error("network blocked in tests"); };
 
@@ -41,12 +44,17 @@ function provider(answer = () => reply(granted())) {
 }
 const request = (body = { key: KEY }, headers = { "content-type": "application/json" }, url = "https://sunglasses.dev/api/licence") =>
   new Request(url, { method: "POST", headers, body: JSON.stringify(body) });
-const run = (environment, stub = provider(), req = request()) => mod.licenceRoute(req, environment, { now: NOW, fetchImpl: stub });
+// The test key stands in for the throwaway sandbox key: its fingerprint is handed to the route as the pairing
+// constant, so the rows can exercise the sandbox address. The shipped constant stays null until the real key exists.
+const SANDBOX_KEY_FP = vectors.fingerprint;
+const OTHER_SEED = "ab".repeat(32);
+const run = (environment, stub = provider(), req = request(), options = { sandboxFp: SANDBOX_KEY_FP }) =>
+  mod.licenceRoute(req, environment, { now: NOW, fetchImpl: stub, ...options });
 
 test("unset, empty or null: the production address", async () => {
   for (const setting of [undefined, null, ""]) {
     const stub = provider();
-    const res = await run(env({ POLAR_API_BASE: setting }), stub);
+    const res = await run(env({ POLAR_API_BASE: setting }), stub, request(), { sandboxFp: null });
     assert.equal(res.status, 200, String(setting));
     assert.deepEqual(stub.calls.map((c) => c.url), [PRODUCTION + PATH]);
   }
@@ -55,7 +63,7 @@ test("unset, empty or null: the production address", async () => {
 test("the sandbox address is used only when the setting names exactly it, and the call is otherwise the same", async () => {
   const prod = provider();
   const box = provider();
-  const a = await run(env(), prod);
+  const a = await run(env(), prod, request(), { sandboxFp: null });
   const b = await run(env({ POLAR_API_BASE: SANDBOX }), box);
   assert.deepEqual(box.calls.map((c) => c.url), [SANDBOX + PATH]);
   const [p, s] = [prod.calls[0].init, box.calls[0].init];
@@ -69,12 +77,12 @@ test("the sandbox address is used only when the setting names exactly it, and th
 });
 
 test("the answer to a buyer is the same bytes under both addresses", async () => {
-  const a = await (await run(env())).text();
+  const a = await (await run(env(), provider(), request(), { sandboxFp: null })).text();
   const b = await (await run(env({ POLAR_API_BASE: SANDBOX }))).text();
   assert.equal(a, b);
   for (const patch of [{ status: "revoked" }, { organization_id: "00000000-0000-4000-8000-000000000000" }]) {
     const stub = () => reply({ ...granted(), ...patch });
-    const x = await run(env(), provider(stub));
+    const x = await run(env(), provider(stub), request(), { sandboxFp: null });
     const y = await run(env({ POLAR_API_BASE: SANDBOX }), provider(stub));
     assert.equal(x.status, y.status);
     assert.equal(await x.text(), await y.text());
@@ -115,24 +123,121 @@ test("a request cannot choose the address: not by body, header, query string or 
   const res = await run(env(), stub, request(
     { key: KEY, polar_api_base: SANDBOX, base: "https://evil.example", POLAR_API_BASE: SANDBOX },
     { "content-type": "application/json", "x-polar-api-base": SANDBOX, "polar-api-base": SANDBOX, host: "sandbox-api.polar.sh" },
-    "https://sunglasses.dev/api/licence?polar_api_base=" + SANDBOX + "&base=https://evil.example"));
+    "https://sunglasses.dev/api/licence?polar_api_base=" + SANDBOX + "&base=https://evil.example"), { sandboxFp: null });
   assert.equal(res.status, 200);
   assert.deepEqual(stub.calls.map((c) => c.url), [PRODUCTION + PATH]);
 });
 
-test("through the real entry point the setting is read from the worker's environment the same way", async () => {
+test("through the real entry point the shipped pairing constant decides: the sandbox address is refused until it names a key", async () => {
   const stub = provider();
   globalThis.fetch = stub;
   try {
     const ctx = { waitUntil() {}, passThroughOnException() {} };
-    const res = await worker.fetch(request(), env({ POLAR_API_BASE: SANDBOX }), ctx);
-    assert.equal(res.status, 200);
-    assert.deepEqual(stub.calls.map((c) => c.url), [SANDBOX + PATH]);
+    const prod = await worker.fetch(request(), env(), ctx);
+    assert.equal(prod.status, 200);
+    assert.deepEqual(stub.calls.map((c) => c.url), [PRODUCTION + PATH]);
+    // The test key is not the sandbox key, so the sandbox address answers not available and nobody is called.
+    assert.notEqual(mod.SANDBOX_MINT_FP, vectors.fingerprint);
+    const box = await worker.fetch(request(), env({ POLAR_API_BASE: SANDBOX }), ctx);
+    assert.equal(box.status, 503);
+    assert.equal(stub.calls.length, 1);
     const bad = await worker.fetch(request(), env({ POLAR_API_BASE: "https://evil.example" }), ctx);
     assert.equal(bad.status, 503);
     assert.equal(stub.calls.length, 1);
   } finally {
     globalThis.fetch = async () => { throw new Error("network blocked in tests"); };
+  }
+});
+
+test("the shipped pairing constant is unset or a plain 64-character fingerprint", () => {
+  assert.ok(mod.SANDBOX_MINT_FP === null || /^[0-9a-f]{64}$/.test(mod.SANDBOX_MINT_FP));
+});
+
+// ---- the pairing: the sandbox address works only with the sandbox key, and that key only with the sandbox address
+
+async function pair(base, useSandboxKey, stub = provider(), options) {
+  let environment = env({ POLAR_API_BASE: base });
+  if (!useSandboxKey) {
+    // a second key, standing for the production key: the fingerprint its seed really makes
+    const probe = await mod.mintLicence({ seed: OTHER_SEED, licenceId: "P-x", org: "x", now: NOW, expiresAt: "2027-12-18T00:00:00Z" });
+    environment = env({ POLAR_API_BASE: base, LICENCE_MINT_SEED: OTHER_SEED, MINT_KEY_FP: probe.key_id });
+  }
+  const res = await run(environment, stub, request(), options ?? { sandboxFp: SANDBOX_KEY_FP });
+  return { res, stub };
+}
+
+test("pair 1: sandbox address with the sandbox key goes through", async () => {
+  const { res, stub } = await pair(SANDBOX, true);
+  assert.equal(res.status, 200);
+  assert.deepEqual(stub.calls.map((c) => c.url), [SANDBOX + PATH]);
+});
+
+test("pair 2: sandbox address with any other key is refused before any call", async () => {
+  const { res, stub } = await pair(SANDBOX, false);
+  assert.equal(res.status, 503);
+  assert.equal((await res.json()).code, "not_configured");
+  assert.deepEqual(stub.calls, []);
+});
+
+test("pair 3: the production address with the sandbox key is refused before any call", async () => {
+  for (const base of [undefined, "", PRODUCTION]) {
+    const { res, stub } = await pair(base, true);
+    assert.equal(res.status, 503, String(base));
+    assert.equal((await res.json()).code, "not_configured");
+    assert.deepEqual(stub.calls, [], String(base));
+  }
+});
+
+test("pair 4: the production address with any other key goes through", async () => {
+  const { res, stub } = await pair(PRODUCTION, false);
+  assert.equal(res.status, 200);
+  assert.deepEqual(stub.calls.map((c) => c.url), [PRODUCTION + PATH]);
+});
+
+test("while the pairing constant is unset, the sandbox address is refused with every key and production is not affected", async () => {
+  for (const useSandboxKey of [true, false]) {
+    const { res, stub } = await pair(SANDBOX, useSandboxKey, provider(), { sandboxFp: null });
+    assert.equal(res.status, 503);
+    assert.deepEqual(stub.calls, []);
+  }
+  const { res } = await pair(PRODUCTION, false, provider(), { sandboxFp: null });
+  assert.equal(res.status, 200);
+});
+
+test("addressMatchesKey is the whole rule", () => {
+  const A = "a".repeat(64);
+  const B = "b".repeat(64);
+  assert.equal(mod.addressMatchesKey(SANDBOX, A, A), true);
+  assert.equal(mod.addressMatchesKey(SANDBOX, B, A), false);
+  assert.equal(mod.addressMatchesKey(PRODUCTION, A, A), false);
+  assert.equal(mod.addressMatchesKey(PRODUCTION, B, A), true);
+  assert.equal(mod.addressMatchesKey(SANDBOX, A, null), false);
+  assert.equal(mod.addressMatchesKey(PRODUCTION, A, null), true);
+  assert.equal(mod.addressMatchesKey(SANDBOX, undefined, A), false);
+  assert.equal(mod.addressMatchesKey(SANDBOX, A, undefined), false);
+});
+
+test("control: with the guard cut out, the two wrong pairs go through, so the rows above can fail", async () => {
+  const path = fileURLToPath(new URL("../src/licence.js", import.meta.url));
+  const github = pathToFileURL(fileURLToPath(new URL("../src/github.js", import.meta.url))).href;
+  const source = readFileSync(path, "utf8");
+  const guard = '  if (!addressMatchesKey(base, minted.keyId, sandboxFp)) return refuse("not_configured", 503);\n';
+  assert.equal(source.split(guard).length, 2, "the guard line is present exactly once");
+  const copy = source.replace(guard, "").replace('from "./github.js"', `from "${github}"`);
+  const dir = mkdtempSync(join(tmpdir(), "licence-control-"));
+  const file = join(dir, "licence_without_guard.mjs");
+  writeFileSync(file, copy);
+  try {
+    const bare = await import(pathToFileURL(file).href);
+    const probe = await mod.mintLicence({ seed: OTHER_SEED, licenceId: "P-x", org: "x", now: NOW, expiresAt: "2027-12-18T00:00:00Z" });
+    const wrongSandbox = await bare.licenceRoute(request(), env({ POLAR_API_BASE: SANDBOX, LICENCE_MINT_SEED: OTHER_SEED, MINT_KEY_FP: probe.key_id }),
+      { now: NOW, fetchImpl: provider(), sandboxFp: SANDBOX_KEY_FP });
+    const wrongProduction = await bare.licenceRoute(request(), env({ POLAR_API_BASE: PRODUCTION }),
+      { now: NOW, fetchImpl: provider(), sandboxFp: SANDBOX_KEY_FP });
+    assert.equal(wrongSandbox.status, 200);
+    assert.equal(wrongProduction.status, 200);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
