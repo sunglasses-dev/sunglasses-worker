@@ -41,3 +41,20 @@ simple = { limit = 30, period = 60 }
 # Turnstile: set TURNSTILE_SECRET via `wrangler secret put TURNSTILE_SECRET`
 # at launch (widget created in CF dash). Unset = the demo routes refuse (fail
 # closed). Local dev only: set TURNSTILE_DISABLED="1" in .dev.vars to skip it.
+
+# /licence (paid report): two counters, per address and per key HASH (the limiter
+# never sees a key). The route refuses when a limiter is absent. Secrets, set by
+# AZ's own script and never in this file: LICENCE_MINT_SEED (32 byte Ed25519 seed,
+# its public half is listed in the scanner's licence module) and
+# POLAR_ORGANIZATION_ID. Unset = the route refuses (fails closed).
+[[unsafe.bindings]]
+name = "LICENCE_IP_LIMITER"
+type = "ratelimit"
+namespace_id = "1002"
+simple = { limit = 10, period = 60 }
+
+[[unsafe.bindings]]
+name = "LICENCE_KEY_LIMITER"
+type = "ratelimit"
+namespace_id = "1003"
+simple = { limit = 5, period = 60 }

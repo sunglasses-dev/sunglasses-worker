@@ -1,0 +1,329 @@
+// POST /licence {key} -> the buyer's licence file.
+//
+// The buyer pastes the licence key the checkout gave them. This route asks the
+// checkout provider's public validate endpoint about it, server side, and only
+// on a "granted" answer for our own organization AND our own product signs a licence file (the format the scanner's offline
+// check reads) with the mint key held as a Worker secret.
+//
+// PRIVACY: nothing is stored and nothing is logged. The key is read from the
+// request body, sent to the provider once, and dropped. There is no KV, D1 or R2
+// here, and no console call in this file (a test pins both).
+//
+// FAILS CLOSED: no mint secret, no organization id, a provider that is down, a
+// slow or oversize answer, an answer that is anything but a plain "granted"
+// for our own organization, or a rate limit binding that is absent = no
+// licence, one plain line.
+import { readCapped } from "./github.js";
+
+const POLAR_VALIDATE = "https://api.polar.sh/v1/customer-portal/license-keys/validate";
+const POLAR_VERSION = "2026-10";
+const POLAR_TIMEOUT_MS = 5000;
+const MAX_POLAR_BYTES = 65_536;
+const MAX_BODY_BYTES = 1024;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const KEY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$/;
+
+export const LICENCE_FORMAT = 1;
+export const PLAN = "report-card-annual";
+// A subscription key carries no expiry of its own (the provider revokes it
+// instead), so the licence runs one year from the day it is issued. The buyer
+// comes back to this page after a renewal for a fresh file.
+export const TERM_DAYS = 366;
+const MAX_TERM_DAYS = 400;
+const DOMAIN = "sunglasses-licence/1\0";
+const FINGERPRINT_DOMAIN = "sunglasses-receipt-key/1\0ed25519\0";
+const DEFAULT_ORG = "Founding member";
+const MAX_ORG = 120;
+
+// The same plain lines the page shows. None carries the key or any provider text.
+export const LINES = {
+  bad_request: "Paste the licence key from your purchase.",
+  too_big: "That request is too large.",
+  not_granted: "That key is not valid for a licence.",
+  provider_down: "The checkout service did not answer. Try again in a minute.",
+  not_configured: "Licences are not available right now.",
+  rate_limited: "Too many tries. Wait a minute and try again.",
+  not_found: "Not found.",
+  wrong_type: "Send the key as JSON.",
+  internal: "Something went wrong. Try again in a minute.",
+};
+
+// Plain headers: no CORS, on every answer including a preflight (OPTIONS = 404).
+// The page that calls this is on the same origin.
+const HEADERS = {
+  "Cache-Control": "no-store",
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+  "Referrer-Policy": "no-referrer",
+};
+
+function refuse(code, status) {
+  return new Response(JSON.stringify({ error: LINES[code], code }), {
+    status,
+    headers: { "Content-Type": "application/json", ...HEADERS },
+  });
+}
+
+const hex = (bytes) => [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+const fromHex = (text) => Uint8Array.from(text.match(/../g) || [], (h) => parseInt(h, 16));
+const utf8 = (text) => new TextEncoder().encode(text);
+
+async function sha256Hex(bytes) {
+  return hex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
+}
+
+// The scanner's canonical line: sorted keys, compact, UTF-8, not escaped past
+// what JSON requires, one trailing LF. Every member here is a string or the
+// integer `v`, so JSON.stringify over a sorted object is that encoding.
+export function canonical(record) {
+  const sorted = {};
+  for (const name of Object.keys(record).sort()) sorted[name] = record[name];
+  return JSON.stringify(sorted) + "\n";
+}
+
+export function signingBytes(body) {
+  return utf8(DOMAIN + canonical(body));
+}
+
+// Control characters (C0, DEL, C1) and lone surrogates cannot be signed bytes; text longer
+// than the field allows is cut on a character boundary. Empty = the default.
+export function cleanOrg(value) {
+  if (typeof value !== "string") return DEFAULT_ORG;
+  let text = "";
+  for (const ch of value) {
+    const code = ch.codePointAt(0);
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f) || (code >= 0xd800 && code <= 0xdfff)) continue;
+    text += ch;
+  }
+  text = [...text.trim()].slice(0, MAX_ORG).join("").trim();
+  return text || DEFAULT_ORG;
+}
+
+const dayOf = (date) => date.toISOString().slice(0, 10);
+
+const ISO_DAY = /^(\d{4})-(\d{2})-(\d{2})(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))?$/;
+
+// The licence's dates. An expiry that is ABSENT or null gets the default term.
+// One that is present gets no default: a malformed one is an answer we cannot
+// trust ({malformed}), one already over is no licence ({ended}).
+export function termDates(now, expiresAt) {
+  const issued = dayOf(now);
+  let end = new Date(now.getTime() + TERM_DAYS * 86_400_000);
+  if (expiresAt !== undefined && expiresAt !== null) {
+    const parts = typeof expiresAt === "string" ? ISO_DAY.exec(expiresAt) : null;
+    const given = parts ? new Date(expiresAt) : null;
+    const real = given && !Number.isNaN(given.getTime())
+      && dayOf(new Date(Date.UTC(+parts[1], +parts[2] - 1, +parts[3]))) === `${parts[1]}-${parts[2]}-${parts[3]}`;
+    if (!real) return { malformed: true };
+    end = given;
+  }
+  const cap = new Date(now.getTime() + MAX_TERM_DAYS * 86_400_000);
+  if (end > cap) end = cap;
+  if (dayOf(end) < issued) return { ended: true };
+  return { issued, expires: dayOf(end) };
+}
+
+// The mint key is a 32 byte Ed25519 seed, base64 or hex, held as a secret.
+function seedBytes(secret) {
+  const text = String(secret).trim();
+  if (/^[0-9a-fA-F]{64}$/.test(text)) return fromHex(text);
+  // Strict base64 for exactly 32 bytes (44 characters, one pad); atob alone forgives too much.
+  if (!/^[A-Za-z0-9+/]{43}=$/.test(text)) return null;
+  try {
+    const raw = Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
+    return raw.length === 32 ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+const PKCS8_PREFIX = fromHex("302e020100300506032b657004220420");
+
+async function mintKey(secret) {
+  const seed = seedBytes(secret);
+  if (!seed) return null;
+  const der = new Uint8Array(PKCS8_PREFIX.length + 32);
+  der.set(PKCS8_PREFIX);
+  der.set(seed, PKCS8_PREFIX.length);
+  try {
+    const privateKey = await crypto.subtle.importKey("pkcs8", der, { name: "Ed25519" }, true, ["sign"]);
+    const jwk = await crypto.subtle.exportKey("jwk", privateKey);
+    const x = jwk.x.replace(/-/g, "+").replace(/_/g, "/");
+    const publicRaw = Uint8Array.from(atob(x + "=".repeat((4 - (x.length % 4)) % 4)), (c) => c.charCodeAt(0));
+    const keyId = await sha256Hex(new Uint8Array([...utf8(FINGERPRINT_DOMAIN), ...publicRaw]));
+    return { privateKey, keyId };
+  } catch {
+    return null;
+  }
+}
+
+export async function mintLicence({ seed, licenceId, org, now, expiresAt }) {
+  const minted = await mintKey(seed);
+  if (!minted) return null;
+  const term = termDates(now, expiresAt);
+  if (!term.issued) return null;
+  const { issued, expires } = term;
+  const body = {
+    v: LICENCE_FORMAT,
+    licence_id: String(licenceId).slice(0, 64),
+    org: cleanOrg(org),
+    plan: PLAN,
+    issued,
+    expires,
+    key_id: minted.keyId,
+  };
+  const signature = await crypto.subtle.sign("Ed25519", minted.privateKey, signingBytes(body));
+  return { ...body, signature: hex(new Uint8Array(signature)) };
+}
+
+async function limited(binding, key) {
+  // Absent binding on a paid route = refuse. Throwing = refuse.
+  if (!binding) return true;
+  try {
+    const { success } = await binding.limit({ key });
+    return success !== true;
+  } catch {
+    return true;
+  }
+}
+
+async function readBody(request) {
+  if (Number(request.headers.get("content-length")) > MAX_BODY_BYTES) return { tooBig: true };
+  try {
+    const reader = request.body?.getReader();
+    const chunks = [];
+    let size = 0;
+    if (reader) {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > MAX_BODY_BYTES) {
+          reader.cancel().catch(() => {});
+          return { tooBig: true };
+        }
+        chunks.push(value);
+      }
+    }
+    const bytes = new Uint8Array(size);
+    let at = 0;
+    for (const chunk of chunks) { bytes.set(chunk, at); at += chunk.byteLength; }
+    const body = JSON.parse(new TextDecoder().decode(bytes));
+    if (!body || typeof body !== "object" || Array.isArray(body)) return { bad: true };
+    return { body };
+  } catch {
+    return { bad: true };
+  }
+}
+
+// Asks the provider about one key. Returns {granted: record}, {denied: true}
+// (the provider said no) or {down: true} (anything we cannot trust).
+async function askProvider(key, organizationId, benefitId, fetchImpl, timeoutMs) {
+  let res;
+  try {
+    res = await fetchImpl(POLAR_VALIDATE, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Polar-Version": POLAR_VERSION },
+      body: JSON.stringify({ key, organization_id: organizationId, benefit_id: benefitId }),
+      signal: AbortSignal.timeout(timeoutMs),
+      redirect: "error",
+    });
+  } catch {
+    return { down: true };
+  }
+  // 404 is the provider's one answer for unknown, revoked, disabled and expired.
+  if (res.status === 404 || res.status === 400 || res.status === 422) {
+    res.body?.cancel?.().catch(() => {});
+    return { denied: true };
+  }
+  if (res.status !== 200) {
+    res.body?.cancel?.().catch(() => {});
+    return { down: true };
+  }
+  let record;
+  try {
+    const read = await readCapped(res, MAX_POLAR_BYTES);
+    if (read.tooBig) return { down: true };
+    record = JSON.parse(read.text);
+  } catch {
+    return { down: true };
+  }
+  if (!record || typeof record !== "object" || record.status !== "granted") return { denied: true };
+  if (record.organization_id !== organizationId) return { denied: true };
+  // The product: a granted key of any other benefit of ours is not this licence.
+  if (record.benefit_id !== benefitId) return { denied: true };
+  // An answer without a proper record id is an answer we cannot trust.
+  if (typeof record.id !== "string" || !UUID.test(record.id)) return { down: true };
+  return { granted: record };
+}
+
+// Any error out of the route is answered here, with this route's own closed
+// headers, so nothing reaches the worker's shared 500 (which is cross-origin).
+export async function licenceRoute(request, env, options = {}) {
+  try {
+    return await handle(request, env, options);
+  } catch {
+    return refuse("internal", 500);
+  }
+}
+
+const isJson = (type) => /^application\/json\s*(;.*)?$/i.test(type || "");
+
+async function handle(request, env, { now = new Date(), fetchImpl = fetch, timeoutMs = POLAR_TIMEOUT_MS } = {}) {
+  if (request.method !== "POST") return refuse("not_found", 404);
+
+  const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+  if (await limited(env?.LICENCE_IP_LIMITER, ip)) return refuse("rate_limited", 429);
+
+  // The media type is checked before a byte of the body is read.
+  if (!isJson(request.headers.get("content-type"))) return refuse("wrong_type", 415);
+
+  const read = await readBody(request);
+  if (read.tooBig) return refuse("too_big", 413);
+  if (read.bad) return refuse("bad_request", 400);
+  const key = typeof read.body.key === "string" ? read.body.key.trim() : "";
+  if (!KEY_PATTERN.test(key)) return refuse("bad_request", 400);
+
+  // Per key, on a hash: the limiter never sees the key itself.
+  const keyDigest = (await sha256Hex(utf8(key))).slice(0, 32);
+  if (await limited(env?.LICENCE_KEY_LIMITER, keyDigest)) return refuse("rate_limited", 429);
+
+  if (!env?.LICENCE_MINT_SEED || !env?.POLAR_ORGANIZATION_ID || !env?.POLAR_BENEFIT_ID) return refuse("not_configured", 503);
+  // Checked before the provider is asked, so a bad secret never costs a call.
+  // The key derived from the secret must be the one we published: a mistaken
+  // or swapped seed signs files nobody trusts, so it signs nothing.
+  const minted = await mintKey(env.LICENCE_MINT_SEED);
+  if (!minted || minted.keyId !== env.MINT_KEY_FP) {
+    return refuse("not_configured", 503);
+  }
+
+  const answer = await askProvider(key, String(env.POLAR_ORGANIZATION_ID), String(env.POLAR_BENEFIT_ID), fetchImpl, timeoutMs);
+  if (answer.down) return refuse("provider_down", 503);
+  if (!answer.granted) return refuse("not_granted", 403);
+
+  const term = termDates(now, answer.granted.expires_at);
+  if (term.malformed) return refuse("provider_down", 503);
+  if (term.ended) return refuse("not_granted", 403);
+
+  const customer = answer.granted.customer;
+  // A name that carries the key itself would put the key into the file.
+  let org = cleanOrg(customer && typeof customer === "object" ? customer.name : null);
+  if (org.includes(key)) org = DEFAULT_ORG;
+  const licence = await mintLicence({
+    seed: env.LICENCE_MINT_SEED,
+    licenceId: `P-${answer.granted.id}`,
+    org,
+    now,
+    expiresAt: answer.granted.expires_at,
+  });
+  if (!licence) return refuse("not_configured", 503);
+
+  return new Response(JSON.stringify(licence, null, 2) + "\n", {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json",
+      "Content-Disposition": 'attachment; filename="licence.json"',
+      ...HEADERS,
+    },
+  });
+}
