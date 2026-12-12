@@ -536,7 +536,7 @@ test("source rows: no storage binding, no console call, no outside address but t
   assert.ok(!/console\./.test(source));
   assert.ok(!/\b(KV|D1|R2|caches|waitUntil|localStorage)\b/.test(source));
   assert.deepEqual([...source.matchAll(/https?:\/\/[^\s"'`)]+/g)].map((m) => m[0]),
-    ["https://api.polar.sh/v1/customer-portal/license-keys/validate"]);
+    ["https://api.polar.sh", "https://sandbox-api.polar.sh"]);
   const wrangler = readFileSync(new URL("../wrangler.toml", import.meta.url), "utf8");
   assert.ok(!/(LICENCE_MINT_SEED|POLAR_ORGANIZATION_ID|POLAR_BENEFIT_ID|MINT_KEY_FP)\s*=/.test(wrangler), "no secret value in the config");
 });

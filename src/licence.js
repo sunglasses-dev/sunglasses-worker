@@ -15,7 +15,18 @@
 // licence, one plain line.
 import { readCapped } from "./github.js";
 
-const POLAR_VALIDATE = "https://api.polar.sh/v1/customer-portal/license-keys/validate";
+// The provider's address is one of exactly two, chosen by a setting on the worker (never by a request):
+// production, or Polar's separate sandbox for rehearsals with no real money. Unset or empty = production.
+// Anything else, even a look-alike or the same host with a trailing slash, is not a setting we accept.
+const POLAR_PRODUCTION = "https://api.polar.sh";
+const POLAR_SANDBOX = "https://sandbox-api.polar.sh";
+const POLAR_VALIDATE_PATH = "/v1/customer-portal/license-keys/validate";
+
+export function polarBase(setting) {
+  if (setting === undefined || setting === null || setting === "") return POLAR_PRODUCTION;
+  if (setting === POLAR_PRODUCTION || setting === POLAR_SANDBOX) return setting;
+  return null;
+}
 const POLAR_VERSION = "2026-10";
 const POLAR_TIMEOUT_MS = 5000;
 const MAX_POLAR_BYTES = 65_536;
@@ -218,10 +229,10 @@ async function readBody(request) {
 
 // Asks the provider about one key. Returns {granted: record}, {denied: true}
 // (the provider said no) or {down: true} (anything we cannot trust).
-async function askProvider(key, organizationId, benefitId, fetchImpl, timeoutMs) {
+async function askProvider(base, key, organizationId, benefitId, fetchImpl, timeoutMs) {
   let res;
   try {
-    res = await fetchImpl(POLAR_VALIDATE, {
+    res = await fetchImpl(base + POLAR_VALIDATE_PATH, {
       method: "POST",
       headers: { "Content-Type": "application/json", "Polar-Version": POLAR_VERSION },
       body: JSON.stringify({ key, organization_id: organizationId, benefit_id: benefitId }),
@@ -288,7 +299,8 @@ async function handle(request, env, { now = new Date(), fetchImpl = fetch, timeo
   const keyDigest = (await sha256Hex(utf8(key))).slice(0, 32);
   if (await limited(env?.LICENCE_KEY_LIMITER, keyDigest)) return refuse("rate_limited", 429);
 
-  if (!env?.LICENCE_MINT_SEED || !env?.POLAR_ORGANIZATION_ID || !env?.POLAR_BENEFIT_ID) return refuse("not_configured", 503);
+  const base = polarBase(env?.POLAR_API_BASE);
+  if (!base || !env?.LICENCE_MINT_SEED || !env?.POLAR_ORGANIZATION_ID || !env?.POLAR_BENEFIT_ID) return refuse("not_configured", 503);
   // Checked before the provider is asked, so a bad secret never costs a call.
   // The key derived from the secret must be the one we published: a mistaken
   // or swapped seed signs files nobody trusts, so it signs nothing.
@@ -297,7 +309,7 @@ async function handle(request, env, { now = new Date(), fetchImpl = fetch, timeo
     return refuse("not_configured", 503);
   }
 
-  const answer = await askProvider(key, String(env.POLAR_ORGANIZATION_ID), String(env.POLAR_BENEFIT_ID), fetchImpl, timeoutMs);
+  const answer = await askProvider(base, key, String(env.POLAR_ORGANIZATION_ID), String(env.POLAR_BENEFIT_ID), fetchImpl, timeoutMs);
   if (answer.down) return refuse("provider_down", 503);
   if (!answer.granted) return refuse("not_granted", 403);
 
