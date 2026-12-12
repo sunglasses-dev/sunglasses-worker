@@ -9,6 +9,7 @@ import { parseGitHubUrl, fetchRawFile, readCapped, AGENT_SURFACES, GITHUB_CAPS, 
 import { rollupRepo, TIER_B_IDS, TIER_S_SIGNATURE_IDS } from "./policy.js";
 import { shownText, withShownText } from "./shown_text.js";
 import { maskDocument, maskReport } from "./door_mask.js";
+import { licenceRoute } from "./licence.js";
 
 const MAX_BYTES = 100_000; // Workers CPU guard
 // The request body is read under its own ceiling before it is parsed. This is a
@@ -183,6 +184,10 @@ async function route(request, env) {
     // Same-origin route on sunglasses.dev mounts this worker under /api/*;
     // workers.dev keeps the bare paths. Normalize so both work.
     const path = url.pathname.replace(/^\/api(?=\/|$)/, "") || "/";
+
+    // The paid report's licence. Its own module, ahead of the general preflight
+    // answer below: no CORS on any method, no logging, no storage.
+    if (path === "/licence") return licenceRoute(request, env);
 
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: { ...CORS, ...SECURITY } });
 
