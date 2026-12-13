@@ -317,6 +317,8 @@ export function mapAssigned(text, fn) {
   return out;
 }
 export const lowerPinned = (text) => mapAssigned(text, (t) => t.toLowerCase());
+// Only A to Z move, and only to a to z: for an id or an address that is hex and digits by shape, where no other letter may change.
+export const lowerAscii = (text) => text.replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 32));
 // str.upper() written whole from the table: the engine's own answer drifts on a character that is assigned in both
 // versions, so passing the unassigned through is not enough here.
 const UPPER = new Map();

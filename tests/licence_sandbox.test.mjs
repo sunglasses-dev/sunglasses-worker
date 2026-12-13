@@ -29,11 +29,11 @@ const allow = { limit: async () => ({ success: true }) };
 const env = (over = {}) => ({
   LICENCE_MINT_SEED: vectors.seed_hex, MINT_KEY_FP: vectors.fingerprint,
   POLAR_ORGANIZATION_ID: ORG_ID, POLAR_BENEFIT_ID: BENEFIT_ID,
-  LICENCE_IP_LIMITER: allow, LICENCE_KEY_LIMITER: allow, ...over,
+  LICENCE_IP_LIMITER: allow, LICENCE_KEY_LIMITER: allow, LICENCE_ROUTE_LIMITER: allow, ...over,
 });
 const granted = () => ({
   id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", organization_id: ORG_ID, benefit_id: BENEFIT_ID, status: "granted",
-  expires_at: null, customer: { name: "Example Org", email: "buyer@example.invalid" },
+  expires_at: "2027-12-17T00:00:00Z", customer: { name: "Example Org", email: "buyer@example.invalid" },
 });
 const reply = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json" } });
 function provider(answer = () => reply(granted())) {
@@ -223,7 +223,8 @@ test("control: with the guard cut out, the two wrong pairs go through, so the ro
   const source = readFileSync(path, "utf8");
   const guard = '  if (!addressMatchesKey(base, minted.keyId, sandboxFp)) return refuse("not_configured", 503);\n';
   assert.equal(source.split(guard).length, 2, "the guard line is present exactly once");
-  const copy = source.replace(guard, "").replace('from "./github.js"', `from "${github}"`);
+  const pinned = pathToFileURL(fileURLToPath(new URL("../src/pinned.js", import.meta.url))).href;
+  const copy = source.replace(guard, "").replace('from "./github.js"', `from "${github}"`).replace('from "./pinned.js"', `from "${pinned}"`);
   const dir = mkdtempSync(join(tmpdir(), "licence-control-"));
   const file = join(dir, "licence_without_guard.mjs");
   writeFileSync(file, copy);

@@ -42,11 +42,16 @@ simple = { limit = 30, period = 60 }
 # at launch (widget created in CF dash). Unset = the demo routes refuse (fail
 # closed). Local dev only: set TURNSTILE_DISABLED="1" in .dev.vars to skip it.
 
-# /licence (paid report): two counters, per address and per key HASH (the limiter
-# never sees a key). The route refuses when a limiter is absent. Secrets, set by
-# AZ's own script and never in this file: LICENCE_MINT_SEED (32 byte Ed25519 seed,
-# its public half is listed in the scanner's licence module) and
-# POLAR_ORGANIZATION_ID. Unset = the route refuses (fails closed).
+# /licence (paid report): three counters. Per address (an IPv6 line counts as its /64),
+# per key HASH (the limiter never sees a key), and one for the whole route (calls to the
+# checkout provider per minute, whoever sends them). The route refuses when any of the three
+# is not declared. Settings the route needs, all four set by AZ's own script and never in this
+# file: LICENCE_MINT_SEED (32 byte Ed25519 seed, its public half is listed in the scanner's
+# licence module), MINT_KEY_FP (that public key's fingerprint), POLAR_ORGANIZATION_ID and
+# POLAR_BENEFIT_ID (each a plain id of the form 8-4-4-4-12 hex characters, any letter case;
+# space or a line break at either end is cut off, anything else that is not an id is refused).
+# Optional: POLAR_API_BASE (the sandbox address, for rehearsals). Unset or not shaped like
+# an id = the route refuses (503, nobody is called).
 [[unsafe.bindings]]
 name = "LICENCE_IP_LIMITER"
 type = "ratelimit"
@@ -58,3 +63,11 @@ name = "LICENCE_KEY_LIMITER"
 type = "ratelimit"
 namespace_id = "1003"
 simple = { limit = 5, period = 60 }
+
+# The route-wide ceiling on provider calls per minute, set well above what launch traffic
+# can send, so that no set of senders can spend more than this against the provider.
+[[unsafe.bindings]]
+name = "LICENCE_ROUTE_LIMITER"
+type = "ratelimit"
+namespace_id = "1004"
+simple = { limit = 120, period = 60 }

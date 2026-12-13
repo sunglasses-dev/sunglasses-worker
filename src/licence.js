@@ -14,6 +14,7 @@
 // for our own organization, or a rate limit binding that is absent = no
 // licence, one plain line.
 import { readCapped } from "./github.js";
+import { lowerAscii } from "./pinned.js";
 
 // The provider's address is one of exactly two, chosen by a setting on the worker (never by a request):
 // production, or Polar's separate sandbox for rehearsals with no real money. Unset or empty = production.
@@ -48,10 +49,10 @@ const KEY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$/;
 
 export const LICENCE_FORMAT = 1;
 export const PLAN = "report-card-annual";
-// A subscription key carries no expiry of its own (the provider revokes it
-// instead), so the licence runs one year from the day it is issued. The buyer
-// comes back to this page after a renewal for a fresh file.
-export const TERM_DAYS = 366;
+// The licence ends on the day the provider says the key ends, never on a day counted from this
+// request: a key with no end date of its own gets no licence (the same answer must not sign a
+// different end date on every visit, or a second year for one payment). The cap below is the
+// longest licence this route will sign whatever the provider says.
 const MAX_TERM_DAYS = 400;
 const DOMAIN = "sunglasses-licence/1\0";
 const FINGERPRINT_DOMAIN = "sunglasses-receipt-key/1\0ed25519\0";
@@ -126,20 +127,18 @@ const dayOf = (date) => date.toISOString().slice(0, 10);
 
 const ISO_DAY = /^(\d{4})-(\d{2})-(\d{2})(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))?$/;
 
-// The licence's dates. An expiry that is ABSENT or null gets the default term.
-// One that is present gets no default: a malformed one is an answer we cannot
-// trust ({malformed}), one already over is no licence ({ended}).
+// The licence's dates. The end is the provider's own expiry for the key. An expiry that is ABSENT
+// or null is {noExpiry}: no licence, a fault of the service and not of the buyer. A malformed one
+// is an answer we cannot trust ({malformed}), one already over is no licence ({ended}).
 export function termDates(now, expiresAt) {
   const issued = dayOf(now);
-  let end = new Date(now.getTime() + TERM_DAYS * 86_400_000);
-  if (expiresAt !== undefined && expiresAt !== null) {
-    const parts = typeof expiresAt === "string" ? ISO_DAY.exec(expiresAt) : null;
-    const given = parts ? new Date(expiresAt) : null;
-    const real = given && !Number.isNaN(given.getTime())
-      && dayOf(new Date(Date.UTC(+parts[1], +parts[2] - 1, +parts[3]))) === `${parts[1]}-${parts[2]}-${parts[3]}`;
-    if (!real) return { malformed: true };
-    end = given;
-  }
+  if (expiresAt === undefined || expiresAt === null) return { noExpiry: true };
+  const parts = typeof expiresAt === "string" ? ISO_DAY.exec(expiresAt) : null;
+  const given = parts ? new Date(expiresAt) : null;
+  const real = given && !Number.isNaN(given.getTime())
+    && dayOf(new Date(Date.UTC(+parts[1], +parts[2] - 1, +parts[3]))) === `${parts[1]}-${parts[2]}-${parts[3]}`;
+  if (!real) return { malformed: true };
+  let end = given;
   const cap = new Date(now.getTime() + MAX_TERM_DAYS * 86_400_000);
   if (end > cap) end = cap;
   if (dayOf(end) < issued) return { ended: true };
@@ -199,6 +198,57 @@ export async function mintLicence({ seed, licenceId, org, now, expiresAt }) {
   return { ...body, signature: hex(new Uint8Array(signature)) };
 }
 
+// The key the per-address counter uses. An IPv4 address counts as itself. An IPv6 line is a /64
+// (2^64 addresses a sender can walk through), so it counts as its first four groups. An IPv4
+// address written inside IPv6 counts as that IPv4 address. Anything unreadable shares one bucket.
+export function addressKey(raw) {
+  const text = typeof raw === "string" ? lowerAscii(raw.trim()).split("%")[0] : "";
+  if (!text) return "unknown";
+  if (!text.includes(":")) {
+    return /^\d{1,3}(\.\d{1,3}){3}$/.test(text) && text.split(".").every((n) => Number(n) <= 255) ? text : "unknown";
+  }
+  let groups = text;
+  const dotted = /^(.*:)(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(text);
+  if (dotted) {
+    const octets = dotted.slice(2).map(Number);
+    if (octets.some((n) => n > 255)) return "unknown";
+    groups = dotted[1] + ((octets[0] << 8) | octets[1]).toString(16) + ":" + ((octets[2] << 8) | octets[3]).toString(16);
+  }
+  const halves = groups.split("::");
+  if (halves.length > 2) return "unknown";
+  const part = (side) => (side === "" ? [] : side.split(":"));
+  const head = part(halves[0]);
+  const tail = halves.length === 2 ? part(halves[1]) : [];
+  const fill = 8 - head.length - tail.length;
+  if (halves.length === 1 ? head.length !== 8 : fill < 1) return "unknown";
+  const all = [...head, ...Array(halves.length === 2 ? fill : 0).fill("0"), ...tail];
+  if (all.length !== 8 || !all.every((g) => /^[0-9a-f]{1,4}$/.test(g))) return "unknown";
+  const numbers = all.map((g) => parseInt(g, 16));
+  if (numbers.slice(0, 5).every((n) => n === 0) && numbers[5] === 0xffff) {
+    return `${numbers[6] >> 8}.${numbers[6] & 255}.${numbers[7] >> 8}.${numbers[7] & 255}`;
+  }
+  return numbers.slice(0, 4).map((n) => n.toString(16)).join(":") + "::/64";
+}
+
+// The organization and product settings are plain ids of the provider's form (a UUID, any letter
+// case). Space, tab and line breaks at the two ends are cut off (a line break after a pasted value
+// is the one innocent slip); nothing inside is repaired, and anything else that is not an id is
+// not a setting: the route says not configured and calls nobody.
+const SETTING_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SETTING_EDGES = /^[ \t\r\n]+|[ \t\r\n]+$/g;
+export function plainId(value) {
+  if (typeof value !== "string") return null;
+  const text = value.replace(SETTING_EDGES, "");
+  return SETTING_ID.test(text) ? lowerAscii(text) : null;
+}
+
+// The ceiling on calls to the provider for the whole route, whoever sends them: the third
+// counter. A binding that is not declared is a route that is not configured (checked before
+// anybody is called); one that denies or throws refuses as a rate limit.
+function routeLimited(binding) {
+  return limited(binding, "licence-route");
+}
+
 async function limited(binding, key) {
   // Absent binding on a paid route = refuse. Throwing = refuse.
   if (!binding) return true;
@@ -254,8 +304,14 @@ async function askProvider(base, key, organizationId, benefitId, fetchImpl, time
   } catch {
     return { down: true };
   }
-  // 404 is the provider's one answer for unknown, revoked, disabled and expired.
-  if (res.status === 404 || res.status === 400 || res.status === 422) {
+  // 404 is the provider's one answer for unknown, revoked, disabled and expired. A 422 says OUR
+  // request was wrong (the provider refused what we sent): that is a fault of the service,
+  // never "that key is not valid".
+  if (res.status === 422) {
+    res.body?.cancel?.().catch(() => {});
+    return { down: true };
+  }
+  if (res.status === 404 || res.status === 400) {
     res.body?.cancel?.().catch(() => {});
     return { denied: true };
   }
@@ -272,9 +328,10 @@ async function askProvider(base, key, organizationId, benefitId, fetchImpl, time
     return { down: true };
   }
   if (!record || typeof record !== "object" || record.status !== "granted") return { denied: true };
-  if (record.organization_id !== organizationId) return { denied: true };
+  const same = (given, ours) => typeof given === "string" && lowerAscii(given) === ours;
+  if (!same(record.organization_id, organizationId)) return { denied: true };
   // The product: a granted key of any other benefit of ours is not this licence.
-  if (record.benefit_id !== benefitId) return { denied: true };
+  if (!same(record.benefit_id, benefitId)) return { denied: true };
   // An answer without a proper record id is an answer we cannot trust.
   if (typeof record.id !== "string" || !UUID.test(record.id)) return { down: true };
   return { granted: record };
@@ -295,7 +352,7 @@ const isJson = (type) => /^application\/json\s*(;.*)?$/i.test(type || "");
 async function handle(request, env, { now = new Date(), fetchImpl = fetch, timeoutMs = POLAR_TIMEOUT_MS, sandboxFp = SANDBOX_MINT_FP } = {}) {
   if (request.method !== "POST") return refuse("not_found", 404);
 
-  const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+  const ip = addressKey(request.headers.get("CF-Connecting-IP"));
   if (await limited(env?.LICENCE_IP_LIMITER, ip)) return refuse("rate_limited", 429);
 
   // The media type is checked before a byte of the body is read.
@@ -312,7 +369,9 @@ async function handle(request, env, { now = new Date(), fetchImpl = fetch, timeo
   if (await limited(env?.LICENCE_KEY_LIMITER, keyDigest)) return refuse("rate_limited", 429);
 
   const base = polarBase(env?.POLAR_API_BASE);
-  if (!base || !env?.LICENCE_MINT_SEED || !env?.POLAR_ORGANIZATION_ID || !env?.POLAR_BENEFIT_ID) return refuse("not_configured", 503);
+  const organizationId = plainId(env?.POLAR_ORGANIZATION_ID);
+  const benefitId = plainId(env?.POLAR_BENEFIT_ID);
+  if (!base || !env?.LICENCE_MINT_SEED || !organizationId || !benefitId || !env?.LICENCE_ROUTE_LIMITER) return refuse("not_configured", 503);
   // Checked before the provider is asked, so a bad secret never costs a call.
   // The key derived from the secret must be the one we published: a mistaken
   // or swapped seed signs files nobody trusts, so it signs nothing.
@@ -323,12 +382,15 @@ async function handle(request, env, { now = new Date(), fetchImpl = fetch, timeo
   // The address and the key that signs must be a matching pair, checked on the key the seed really makes.
   if (!addressMatchesKey(base, minted.keyId, sandboxFp)) return refuse("not_configured", 503);
 
-  const answer = await askProvider(base, key, String(env.POLAR_ORGANIZATION_ID), String(env.POLAR_BENEFIT_ID), fetchImpl, timeoutMs);
+  // Only a request that is about to spend a provider call counts against the route-wide ceiling.
+  if (await routeLimited(env?.LICENCE_ROUTE_LIMITER)) return refuse("rate_limited", 429);
+
+  const answer = await askProvider(base, key, organizationId, benefitId, fetchImpl, timeoutMs);
   if (answer.down) return refuse("provider_down", 503);
   if (!answer.granted) return refuse("not_granted", 403);
 
   const term = termDates(now, answer.granted.expires_at);
-  if (term.malformed) return refuse("provider_down", 503);
+  if (term.malformed || term.noExpiry) return refuse("provider_down", 503);
   if (term.ended) return refuse("not_granted", 403);
 
   const customer = answer.granted.customer;
