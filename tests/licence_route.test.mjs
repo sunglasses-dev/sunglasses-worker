@@ -36,6 +36,7 @@ const env = (over = {}) => ({
   POLAR_BENEFIT_ID: BENEFIT_ID,
   LICENCE_IP_LIMITER: allow,
   LICENCE_KEY_LIMITER: allow,
+  LICENCE_ROUTE_LIMITER: allow,
   ...over,
 });
 
@@ -48,7 +49,7 @@ function explodingEnv() {
 
 const granted = (over = {}) => ({
   id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", organization_id: ORG_ID, benefit_id: BENEFIT_ID, status: "granted",
-  expires_at: null, customer: { name: "Example Org", email: EMAIL }, extra_field: MARKER, ...over,
+  expires_at: "2027-12-17T00:00:00Z", customer: { name: "Example Org", email: EMAIL }, extra_field: MARKER, ...over,
 });
 
 // A stub provider that records every call. A function answer gives a fresh body per call.
@@ -128,7 +129,7 @@ test("a granted key returns a licence file that verifies under the mint public k
   assert.equal(licence.org, "Example Org");
   assert.equal(licence.plan, "report-card-annual");
   assert.equal(licence.issued, "2026-12-17");
-  assert.equal(licence.expires, "2027-12-18");                       // 366 days, no expiry from the provider
+  assert.equal(licence.expires, "2027-12-17");                       // the key's own expiry
   assert.equal(licence.licence_id, "P-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee");
   assert.equal(licence.key_id, vectors.fingerprint);
   assert.equal(await verifies(licence), true);
@@ -143,17 +144,36 @@ test("a base64 seed signs the same file as the hex seed", async () => {
 
 // ---- expiry --------------------------------------------------------------------------
 
-test("the provider's own expiry is used, capped at 400 days; absent or null gets the default term", async () => {
+test("the provider's own expiry is used, capped at 400 days", async () => {
   const run = async (patch) => (await (await post({ key: KEY }, env(), provider(() => jsonReply(granted(patch))))).json());
   assert.equal((await run({ expires_at: "2027-03-01T00:00:00Z" })).expires, "2027-03-01");
   assert.equal((await run({ expires_at: "2027-03-01T05:00:00+00:00" })).expires, "2027-03-01");
   assert.equal((await run({ expires_at: "2027-03-01" })).expires, "2027-03-01");
   assert.equal((await run({ expires_at: "2027-03-01T00:00:00.123456Z" })).expires, "2027-03-01");
   assert.equal((await run({ expires_at: "2099-01-01T00:00:00Z" })).expires, "2028-01-21");
-  assert.equal((await run({ expires_at: null })).expires, "2027-12-18");
-  const absent = granted(); delete absent.expires_at;
-  assert.equal((await (await post({ key: KEY }, env(), provider(() => jsonReply(absent)))).json()).expires, "2027-12-18");
   assert.equal((await run({ expires_at: "2026-12-17T00:00:00Z" })).expires, "2026-12-17");   // valid through the day it ends
+});
+
+test("a granted answer with no expiry signs nothing: no default term, a fault of the service", async () => {
+  const absent = granted(); delete absent.expires_at;
+  for (const answer of [granted({ expires_at: null }), absent]) {
+    const res = await post({ key: KEY }, env(), provider(() => jsonReply(answer)));
+    assert.equal(res.status, 503);
+    const body = await res.json();
+    assert.equal(body.code, "provider_down");
+    assert.equal(body.signature, undefined);
+  }
+  assert.equal(mod.TERM_DAYS, undefined);                              // the 366 day default is gone, not just unused
+  assert.deepEqual(mod.termDates(NOW, null), { noExpiry: true });
+});
+
+test("the same answer on two request days signs one end date", async () => {
+  const same = provider(() => jsonReply(granted({ expires_at: "2027-12-17T00:00:00Z" })));
+  const first = await (await mod.licenceRoute(request({ key: KEY }), env(), { now: NOW, fetchImpl: same })).json();
+  const later = new Date("2027-06-17T10:00:00Z");
+  const second = await (await mod.licenceRoute(request({ key: KEY }), env(), { now: later, fetchImpl: same })).json();
+  assert.equal(first.expires, "2027-12-17");
+  assert.equal(second.expires, "2027-12-17");
 });
 
 test("a present expiry that is malformed is an answer we cannot trust: no file, no default term", async () => {
@@ -245,14 +265,20 @@ test("a customer name that holds the key, also once cleaned, gets the fallback n
   }
 });
 
-test("revoked, disabled, expired and unknown keys (404) and the 400 and 422 answers get the not valid line", async () => {
-  for (const status of [404, 400, 422]) {
+test("revoked, disabled, expired and unknown keys (404) and the 400 answer get the not valid line", async () => {
+  for (const status of [404, 400]) {
     const res = await post({ key: KEY }, env(), provider(() => jsonReply({ error: "x" }, status)));
     assert.equal(res.status, 403, String(status));
     const body = await res.json();
     assert.equal(body.error, mod.LINES.not_granted);
     assert.equal(body.licence_id, undefined);
   }
+});
+
+test("a 422 (the provider refused our request as malformed) is a fault of the service, not a bad key", async () => {
+  const res = await post({ key: KEY }, env(), provider(() => jsonReply({ detail: "x" }, 422)));
+  assert.equal(res.status, 503);
+  assert.equal((await res.json()).code, "provider_down");
 });
 
 test("a 200 that is not a plain granted answer for our organization and our product is refused", async () => {
@@ -552,4 +578,131 @@ test("every plain line is one sentence without the words the product never uses"
 test("the real network was never touched by this file", () => {
   assert.equal(globalThis.fetch, BLOCKED);
   assert.equal(globalFetchCalls, 0);
+});
+
+// ---- settings are plain ids; the address counter holds an IPv6 line as one; a route-wide ceiling ---------
+
+const ID_VARIANTS = [
+  ["organization slug in place of the id", { POLAR_ORGANIZATION_ID: "sunglasses-dev" }],
+  ["organization id with a space inside", { POLAR_ORGANIZATION_ID: ORG_ID.slice(0, 10) + " " + ORG_ID.slice(10) }],
+  ["organization id with a line break inside", { POLAR_ORGANIZATION_ID: ORG_ID.slice(0, 10) + "\n" + ORG_ID.slice(10) }],
+  ["product id in quotes", { POLAR_BENEFIT_ID: `"${BENEFIT_ID}"` }],
+  ["product id with a non-breaking space at the end", { POLAR_BENEFIT_ID: BENEFIT_ID + "\u00a0" }],
+  ["product id with a zero byte at the end", { POLAR_BENEFIT_ID: BENEFIT_ID + "\0" }],
+  ["organization id that is a number", { POLAR_ORGANIZATION_ID: 12345 }],
+  ["product id that is empty", { POLAR_BENEFIT_ID: "" }],
+];
+for (const [name, over] of ID_VARIANTS) {
+  test(`${name}: not configured, nobody is called`, async () => {
+    const stub = ok();
+    const res = await post({ key: KEY }, env(over), stub);
+    assert.equal(res.status, 503);
+    assert.equal((await res.json()).code, "not_configured");
+    assert.equal(stub.calls.length, 0);
+  });
+}
+
+test("space, tab and line breaks at the two ends of an id are cut off, and the sent id is clean", async () => {
+  for (const pad of ["\n", "\r\n", " ", "\t", " \n"]) {
+    for (const over of [{ POLAR_ORGANIZATION_ID: ORG_ID + pad }, { POLAR_ORGANIZATION_ID: pad + ORG_ID }, { POLAR_BENEFIT_ID: BENEFIT_ID + pad }, { POLAR_BENEFIT_ID: pad + BENEFIT_ID + pad }]) {
+      const stub = ok();
+      const res = await post({ key: KEY }, env(over), stub);
+      assert.equal(res.status, 200, JSON.stringify(over));
+      const sent = JSON.parse(stub.calls[0].init.body);
+      assert.equal(sent.organization_id, ORG_ID);
+      assert.equal(sent.benefit_id, BENEFIT_ID);
+    }
+  }
+  assert.equal(mod.plainId(ORG_ID + "\n"), ORG_ID);
+  assert.equal(mod.plainId(null), null);
+});
+
+test("an id typed in capitals is the same id: it is sent in lower case and the answer matches either way", async () => {
+  // Ids with letters in them, so that a change of case is a change.
+  const ORG = "1111aaaa-2222-4333-8444-5555bbbbcccc";
+  const BEN = "9999dddd-8888-4777-8666-5555eeeeffff";
+  const answer = (over = {}) => provider(() => jsonReply(granted({ organization_id: ORG, benefit_id: BEN, ...over })));
+  for (const over of [{ POLAR_ORGANIZATION_ID: ORG.toUpperCase() }, { POLAR_BENEFIT_ID: BEN.toUpperCase() }]) {
+    const stub = answer();
+    const res = await post({ key: KEY }, env({ POLAR_ORGANIZATION_ID: ORG, POLAR_BENEFIT_ID: BEN, ...over }), stub);
+    assert.equal(res.status, 200, JSON.stringify(over));
+    const sent = JSON.parse(stub.calls[0].init.body);
+    assert.equal(sent.organization_id, ORG);
+    assert.equal(sent.benefit_id, BEN);
+  }
+  const upper = answer({ organization_id: ORG.toUpperCase(), benefit_id: BEN.toUpperCase() });     // the provider's own capitals match too
+  assert.equal((await post({ key: KEY }, env({ POLAR_ORGANIZATION_ID: ORG, POLAR_BENEFIT_ID: BEN }), upper)).status, 200);
+  const other = answer({ organization_id: ORG.replace("aaaa", "abab") });                          // a different id is still refused
+  assert.equal((await post({ key: KEY }, env({ POLAR_ORGANIZATION_ID: ORG, POLAR_BENEFIT_ID: BEN }), other)).status, 403);
+});
+
+function counter(limit, seen = []) {
+  const counts = new Map();
+  return { seen, limit: async ({ key }) => { seen.push(key); counts.set(key, (counts.get(key) || 0) + 1); return { success: counts.get(key) <= limit }; } };
+}
+
+test("addressKey: an IPv4 address is itself, an IPv6 line is its /64, mapped IPv4 is the IPv4, junk shares one bucket", () => {
+  assert.equal(mod.addressKey("203.0.113.7"), "203.0.113.7");
+  assert.equal(mod.addressKey("2001:db8:1:2::5"), mod.addressKey("2001:DB8:1:2:ffff:ffff:ffff:ffff"));
+  assert.notEqual(mod.addressKey("2001:db8:1:2::5"), mod.addressKey("2001:db8:1:3::5"));
+  assert.equal(mod.addressKey("::ffff:1.2.3.4"), "1.2.3.4");
+  assert.equal(mod.addressKey("2001:db8::1%eth0"), mod.addressKey("2001:db8::2"));
+  for (const junk of [null, undefined, "", "   ", "not an address", "1:2:3:4:5:6:7:8:9", "1::2::3", "gggg::1", "1.2.3.999", "::ffff:1.2.3.999"]) {
+    assert.equal(mod.addressKey(junk), "unknown", String(junk));
+  }
+});
+
+test("a flood from one IPv6 /64 meets the ten-a-minute limit, one address at a time", async () => {
+  const stub = provider(() => jsonReply({ error: "x" }, 404));
+  const e = env({ LICENCE_IP_LIMITER: counter(10), LICENCE_KEY_LIMITER: counter(5) });
+  const statuses = {};
+  for (let n = 0; n < 60; n += 1) {
+    const key = "SUNGLASSES-00000000-0000-4000-8000-" + String(n).padStart(12, "0");
+    const res = await mod.licenceRoute(request({ key }, { ...TYPE, "CF-Connecting-IP": "2001:db8:1:2::" + (n + 1).toString(16) }), e, { now: NOW, fetchImpl: stub });
+    statuses[res.status] = (statuses[res.status] || 0) + 1;
+  }
+  assert.equal(stub.calls.length, 10);
+  assert.equal(statuses[429], 50);
+});
+
+test("the route-wide ceiling stops provider calls from any set of senders, and counts only calls it lets through", async () => {
+  const ceiling = counter(7);
+  const stub = provider(() => jsonReply({ error: "x" }, 404));
+  const e = env({ LICENCE_ROUTE_LIMITER: ceiling, LICENCE_IP_LIMITER: allow, LICENCE_KEY_LIMITER: allow });
+  const statuses = {};
+  for (let n = 0; n < 20; n += 1) {
+    const key = "SUNGLASSES-00000000-0000-4000-8000-" + String(n).padStart(12, "0");
+    const res = await mod.licenceRoute(request({ key }, { ...TYPE, "CF-Connecting-IP": `198.51.100.${n}` }), e, { now: NOW, fetchImpl: stub });
+    statuses[res.status] = (statuses[res.status] || 0) + 1;
+  }
+  assert.equal(stub.calls.length, 7);
+  assert.equal(statuses[429], 13);
+  const junk = await mod.licenceRoute(request({ key: "short" }), env({ LICENCE_ROUTE_LIMITER: ceiling }), { now: NOW, fetchImpl: stub });
+  assert.equal(junk.status, 400);                                          // a request that never reaches the provider is not counted
+  assert.equal(ceiling.seen.length, 20);
+});
+
+test("a ceiling that denies or throws is a rate limit; one that is not declared is not configured, and nobody is called", async () => {
+  const throws = { limit: async () => { throw new Error("x"); } };
+  for (const binding of [deny, throws]) {
+    const stub = ok();
+    const res = await post({ key: KEY }, env({ LICENCE_ROUTE_LIMITER: binding }), stub);
+    assert.equal(res.status, 429);
+    assert.equal(stub.calls.length, 0);
+  }
+  for (const binding of [undefined, null]) {
+    const stub = ok();
+    const res = await post({ key: KEY }, env({ LICENCE_ROUTE_LIMITER: binding }), stub);
+    assert.equal(res.status, 503);
+    assert.equal((await res.json()).code, "not_configured");
+    assert.equal(stub.calls.length, 0);
+  }
+});
+
+test("wrangler.toml declares the third counter and names every setting the route needs", async () => {
+  const text = (await import("node:fs")).readFileSync(new URL("../wrangler.toml", import.meta.url), "utf8");
+  assert.match(text, /name = "LICENCE_ROUTE_LIMITER"/);
+  for (const name of ["LICENCE_MINT_SEED", "MINT_KEY_FP", "POLAR_ORGANIZATION_ID", "POLAR_BENEFIT_ID", "POLAR_API_BASE"]) {
+    assert.ok(text.includes(name), name);
+  }
 });

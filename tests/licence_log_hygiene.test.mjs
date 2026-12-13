@@ -42,7 +42,7 @@ const deny = { limit: async (arg) => { seen.push(arg); return { success: false }
 const env = (over = {}) => ({
   LICENCE_MINT_SEED: vectors.seed_hex, MINT_KEY_FP: vectors.fingerprint,
   POLAR_ORGANIZATION_ID: ORG_ID, POLAR_BENEFIT_ID: BENEFIT_ID,
-  LICENCE_IP_LIMITER: allow, LICENCE_KEY_LIMITER: allow, ...over,
+  LICENCE_IP_LIMITER: allow, LICENCE_KEY_LIMITER: allow, LICENCE_ROUTE_LIMITER: allow, ...over,
 });
 function explodingEnv() {
   const e = env();
@@ -52,7 +52,7 @@ function explodingEnv() {
 
 const granted = (over = {}) => ({
   id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", organization_id: ORG_ID, benefit_id: BENEFIT_ID, status: "granted",
-  expires_at: null, customer_id: CUSTOMER_ID, customer: { id: CUSTOMER_ID, name: "Example Org", email: EMAIL },
+  expires_at: "2027-12-17T00:00:00Z", customer_id: CUSTOMER_ID, customer: { id: CUSTOMER_ID, name: "Example Org", email: EMAIL },
   extra_field: MARKER, ...over,
 });
 const jsonReply = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json" } });
