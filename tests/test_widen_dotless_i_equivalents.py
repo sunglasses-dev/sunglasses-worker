@@ -15,6 +15,8 @@ Run with python3 -m unittest tests/test_widen_dotless_i_equivalents.py from the 
 """
 import itertools
 import os
+import json
+import subprocess
 import re
 import sys
 import unicodedata
@@ -140,9 +142,28 @@ class AsciiModeIsRefused(unittest.TestCase):
                 cp.convert(source)
 
     def test_a_scoped_ascii_group_is_refused(self):
-        for source in ("(?a:i)", "(?ai:\u0131)", "x(?a:[\u0130])", "(?i:(?a:x))", "(?s-i:(?a:x))"):
+        for source in ("(?ai:\u0131)", "x(?a:[\u0130])", "(?s-i:(?a:x))", "(?a:\\w)", "(?a:.)", "(?a:[^a])",
+                       "(?a:(a))", "(?a:x", "(?a:[a-Z])"):
             with self.subTest(source=source), self.assertRaisesRegex(ValueError, "ASCII"):
                 cp.convert(source)
+
+    def test_a_scoped_ascii_group_of_plain_letters_reads_as_python_reads_it(self):
+        sources = (r"(?a:i)", r"(?a:s)", r"(?a:k)", r"(?a:[a-z])", r"(?a:[_i-l-])", r"(?i:(?a:K))",
+                   r"(?a:your[-_](?:[a-z]{2,12}[-_]){0,2}(?:key|token|secret|password|url)[-_]here)")
+        words = ["your-api-key-here", "YOUR_TOKEN_HERE", "Your-My_secret-Here", "your-x-key-here"]
+        odd = "\u0130\u0131\u017f\u212a\uff53\u0455"
+        words += [w[:n] + c + w[n + 1:] for w in words[:3] for n in range(len(w)) for c in odd]
+        words += [chr(c) for c in range(0x110000) if not 0xD800 <= c <= 0xDFFF]
+        for source in sources:
+            js, flags = cp.convert(source)
+            want = [w for w in words if re.fullmatch(source, w, re.IGNORECASE)]
+            run = subprocess.run(
+                ["node", "-e", "const [s,f,w]=JSON.parse(require('fs').readFileSync(0));const r=new RegExp('^(?:'+s+')$',f);"
+                               "process.stdout.write(JSON.stringify(w.filter((x)=>r.test(x))))"],
+                input=json.dumps([js, flags.replace("m", ""), words]), capture_output=True, text=True, check=True)
+            with self.subTest(source=source):
+                self.assertEqual(json.loads(run.stdout), want)
+                self.assertTrue(want)
 
     def test_the_widening_itself_refuses_a_scoped_ascii_group(self):
         with self.assertRaisesRegex(ValueError, "ASCII"):

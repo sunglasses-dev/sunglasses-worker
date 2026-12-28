@@ -199,6 +199,73 @@ def dot_to_not_newline(src: str) -> str:
     return "".join(out)
 
 
+# A SCOPED ASCII GROUP, `(?a:...)`. Inside it Python's ignore-case knows ASCII pairs only, while JavaScript's
+# `iu` also lets `s` match U+017F and `k` match U+212A. The group is written case by case with the case switch
+# off, `(?-i:...)`, which says the same thing in both. Only letters, digits, `-`, `_`, simple classes of them,
+# plain groups, alternation and counts are read; anything else in such a group is refused, and so is a group in
+# a regex that switches `i` off somewhere, where Python's group would be case-sensitive.
+_ASCII_PIECE = re.compile(r"(?P<count>\{\d+(?:,\d*)?\})|(?P<open>\(\?:)|(?P<close>\))|(?P<keep>[|?*+0-9_\-])"
+                          r"|(?P<letter>[A-Za-z])|(?P<cls>\[(?:[A-Za-z0-9]-[A-Za-z0-9]|[A-Za-z0-9_\-])+\])")
+_SWITCHES_I_OFF = re.compile(r"\(\?[a-zA-Z]*-[a-zA-Z]*i")
+
+
+def _both_cases(cls: str) -> str:
+    """`[a-z_]` as `[a-zA-Z_]`: every letter or letter range of an ASCII class in the other case too. A literal
+    `-` is written `\\-`, which means the same and is also valid under the `v` flag."""
+    out = []
+    for lo, hi, one in re.findall(r"([A-Za-z0-9])-([A-Za-z0-9])|([A-Za-z0-9_\-])", cls[1:-1]):
+        if one:
+            out.append("\\-" if one == "-" else one)
+            if one.isalpha():
+                out.append(one.swapcase())
+        elif (lo.islower() and hi.islower()) or (lo.isupper() and hi.isupper()):
+            out.append(lo + "-" + hi + lo.swapcase() + "-" + hi.swapcase())
+        elif lo.isdigit() and hi.isdigit():
+            out.append(lo + "-" + hi)
+        else:
+            raise ValueError(ASCII_MODE_ERROR)
+    return "[" + "".join(out) + "]"
+
+
+def _ascii_groups(src: str) -> str:
+    """Rewrite every `(?a:...)` of a Python source; a source without one comes back as it was."""
+    out, i, in_class = [], 0, False
+    while i < len(src):
+        if src[i] == "\\":
+            out.append(src[i:i + 2])
+            i += 2
+            continue
+        if in_class or src[i] == "[":
+            in_class = src[i] != "]" or src[i - 1] in "[^"
+            out.append(src[i])
+            i += 1
+            continue
+        if not src.startswith("(?a:", i):
+            out.append(src[i])
+            i += 1
+            continue
+        if _SWITCHES_I_OFF.search(src):
+            raise ValueError(ASCII_MODE_ERROR)
+        out.append("(?-i:")
+        i, depth = i + 4, 1
+        while depth:
+            piece = _ASCII_PIECE.match(src, i)
+            if not piece:
+                raise ValueError(ASCII_MODE_ERROR)
+            text = piece.group(0)
+            if piece.group("open"):
+                depth += 1
+            elif piece.group("close"):
+                depth -= 1
+            elif piece.group("letter"):
+                text = "[" + text.lower() + text.upper() + "]"
+            elif piece.group("cls"):
+                text = _both_cases(text)
+            out.append(text)
+            i = piece.end()
+    return "".join(out)
+
+
 def convert(py_regex: str, guard: bool = False):
     """Convert one Python regex to (js_source, js_flags). Raises ValueError on constructs
     we don't support."""
@@ -225,6 +292,7 @@ def convert(py_regex: str, guard: bool = False):
         src = src[m.end():]
     if verbose:
         src = deverbose(src)
+    src = _ascii_groups(src)
 
     # 2. Mid-pattern global inline flags are a Python quirk; if any remain, bail —
     #    scoped modifier groups (?i:...) are valid in modern V8 so leave those alone.
