@@ -179,6 +179,17 @@ class AsciiModeIsRefused(unittest.TestCase):
         self.assertEqual(cp.convert("(?u)x")[1], "iu")
 
 
+class AnEscapedBracketIsNotAConditionalGroup(unittest.TestCase):
+    def test_an_escaped_bracket_before_a_group_is_translated(self):
+        for src in (r"a\(?(?:x|y)", r"--json,? \(?(?:but )?optional", r"\\\((?:x)"):
+            self.assertIn("(?:", cp.convert(src)[0], src)
+
+    def test_a_real_conditional_group_is_still_refused(self):
+        for src in (r"(a)?(?(1)b|c)", r"(?P<q>\")?x(?(q)\")", r"\\(?(1)b)"):
+            with self.assertRaises(ValueError, msg=src):
+                cp.convert(src)
+
+
 class SpellingsAreDistinctAndComplete(unittest.TestCase):
     def test_no_member_is_listed_twice(self):
         self.assertEqual(len(ALL), len(set(ALL)))
