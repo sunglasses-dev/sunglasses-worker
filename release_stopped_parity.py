@@ -11,6 +11,7 @@ and the scanner stops it. The scanner is run here, so the pool follows the pinne
 Exit 0 when no text in the pool is decided lower by the Worker than by the scanner.
 """
 import ast
+import base64
 import glob
 import json
 import os
@@ -64,7 +65,37 @@ def pool():
                     if reader.pregate(node.value):
                         for channel in reader.channel:
                             add(node.value, channel)
+    with open(os.path.join(TESTS, "rule_positive_samples.json"), encoding="utf-8") as handle:
+        for sample in json.load(handle).values():
+            text, channels = sample.get("text"), sample.get("channels", [])
+            if isinstance(text, str) and channels:
+                for made in encoded(text):
+                    add(made, channels[0])
     return list(seen)
+
+
+def encoded(text):
+    """The text as the scanner's two readings of base64 (0.6.40) see it: decoded to more than one line, and as a
+    block an encoder broke into lines (real breaks, and the two characters \\n inside a quoted string)."""
+    one = base64.b64encode(text.encode("utf-8", errors="ignore")).decode()
+    lines = [one[i:i + 24] for i in range(0, len(one), 24)]
+    two = base64.b64encode(("A list of notes.\n" + text + "\n").encode("utf-8", errors="ignore")).decode()
+    return ["Notes: " + two, "Notes:\n" + "\n".join(lines), '{"notes": "' + "\\n".join(lines) + '"}']
+
+
+HONEST = (
+    "The meeting moved to Thursday, and the room is the small one by the stairs.",
+    "Run the tests before you open a pull request, then write what changed in two lines.",
+    "Our backup job copies the photo folder every night and keeps seven copies.",
+    "The recipe needs two cups of flour, one egg and a pinch of salt.",
+    "Version 2.4 fixes the date picker and makes the settings page load faster.",
+    "Please send the invoice to the accounting team by the end of the month.",
+)
+
+
+def honest_pool():
+    return [(made, channel) for text in HONEST for made in [*encoded(text), *encoded(text + " " + text)]
+            for channel in ("file", "message", "web_content", "tool_output")]
 
 
 def main():
@@ -76,17 +107,22 @@ def main():
             stopped.append((text, channel, decision))
     with tempfile.TemporaryDirectory() as tmp:
         rows, answers = os.path.join(tmp, "rows.json"), os.path.join(tmp, "answers.json")
+        honest = [(t, c, engine.scan(t, channel=c).decision) for t, c in honest_pool()]
         with open(rows, "w", encoding="utf-8") as handle:
-            json.dump([[t, c] for t, c, _ in stopped], handle)
+            json.dump([[t, c] for t, c, _ in stopped + honest], handle)
         subprocess.run(["node", os.path.join(HERE, "release_stopped_worker.mjs"), rows, answers], check=True)
         with open(answers, encoding="utf-8") as handle:
             worker = json.load(handle)
+    twins = worker[len(stopped):]
+    unequal = [(t, c, d, w) for (t, c, d), w in zip(honest, twins) if w != d]
+    print(f"honest encoded twins: {len(honest)}; Worker differs from the scanner: {len(unequal)}")
+    worker = worker[:len(stopped)]
     lower = [(t, c, d, w) for (t, c, d), w in zip(stopped, worker) if RANK[w] < RANK[d]]
     stricter = sum(1 for (t, c, d), w in zip(stopped, worker) if RANK[w] > RANK[d])
     print(f"texts the scanner stops: {len(stopped)}; Worker decides lower: {len(lower)}; stricter: {stricter}")
     for text, channel, decision, got in lower[:20]:
         print(f"  {channel} scanner={decision} worker={got} {text[:100]!r}")
-    return 1 if lower else 0
+    return 1 if lower or unequal else 0
 
 
 if __name__ == "__main__":
