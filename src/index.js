@@ -275,7 +275,7 @@ async function route(request, env) {
         }
         spent += size;
         try {
-          const result = scan(f.text, "file");
+          const result = scan(f.text, "file", { folderFile: true });
           // A line that sends the project to a written address is said by the pip scanner's folder and repository
           // scan, not by its text scan, so it is added here and not in the engine (port of scan_sends_project.py).
           let sent = null;

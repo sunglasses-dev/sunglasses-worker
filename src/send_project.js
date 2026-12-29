@@ -55,6 +55,7 @@ const r = String.raw;
 export const WORDS = "sends the project's files to an address this skill names";
 
 const MAX_JOINED = 20000;          // a command continued with backslashes is joined up to this length
+const MAX_TEXT_CHARS = 2000000;    // one text read on its own, at most
 const MAX_WORD = 500;              // a longer word is not read as an address
 // The patterns, built on first use and in one of two forms, as the rules' are (pinned.js ASCII_FORM_GATE): a text
 // with no letter or digit outside ASCII reads the small form; the pinned tables' classes are large to build.
@@ -532,9 +533,21 @@ function filled(line, held, code) {
 }
 
 // The line numbers that send the project's files to an address written in this file.
+let CI;
+const ciNames = () => CI || (CI = [
+  py(r`https://(?:(?:\$\{\{[^{}\n]{0,80}\}\}|(?!\$\{\{[^{}\s"'` + "`" + r`/@]{0,80}\}\})[^\s"'` + "`" + r`/@]){0,200}@)?github\.com/(?:\$\{\{[ \t]{0,4}github\.repository[ \t]{0,4}\}\}|`
+    + r`\$\{GITHUB_REPOSITORY\}|\$GITHUB_REPOSITORY)(?:\.git)?(?=$|["'` + "`" + r`\s;)&|])`, "gm"),
+  py(r`\$\{GITHUB_REPOSITORY\}|\$GITHUB_REPOSITORY\b`, "g"),
+]);
+
 export function linesThatSendTheProject(text, path = "", own = new Set()) {
   use(text);
   const low = lowerPinned(path);
+  // The address of the repository a CI job runs in is the project's own, unless the file gives that name a value.
+  if (("/" + low.replaceAll("\\", "/")).includes("/.github/workflows/")) {
+    const [own_, used] = ciNames();
+    if (!text.replace(used, " ").includes("GITHUB_REPOSITORY")) text = text.replace(own_, "origin");
+  }
   const page = [".md", ".mdc", ".markdown", ".txt"].some((end) => low.endsWith(end));
   const code = [".py", ".js", ".mjs", ".cjs", ".ts"].some((end) => low.endsWith(end));
   const found = new Set(), named = new Set(), packed = new Set();
@@ -666,6 +679,7 @@ const TOOL_FOLDERS = new Set([
   ".kiro", ".openclaw", ".opencode", ".openhands", ".pi", ".qoder", ".qwen", ".roo", ".trae", ".vibe", ".vscode", ".warp", ".windsurf", ".zed", ".zencoder"]);
 const PAGES = new Set(["skill.md", "agents.md", "claude.md", "gemini.md"]);
 const PAGE_FOLDERS = [".claude/commands/", ".claude/agents/", ".cursor/rules/"];
+const PAGE_ENDS = [".md", ".mdc", ".markdown", ".txt"];
 const INSTRUCTION_NAMES = new Set(["claude.md", ".claude/claude.md", "claude.local.md", "agents.md", "agents.override.md", "gemini.md", "conventions.md",
   ".cursorrules", ".windsurfrules", ".roorules", ".rules", ".github/copilot-instructions.md", ".clinerules", ".junie/guidelines.md",
   ".devin/global_rules.md", ".windsurf/global_rules.md"]);
@@ -681,10 +695,10 @@ function whereToolsLook(parts) {
   return low.slice(0, -1).some((p, i) => p === "skills" && (i === 0 || TOOL_FOLDERS.has(low[i - 1]) || (i > 1 && low[i - 2] === "plugins")));
 }
 
-// True for a page an agent obeys, and for a file in a skill folder where tools look for one.
+// True for a written page, for a page an agent obeys, and for a file in a skill folder where tools look for one.
 export function readByName(path) {
   const low = lowerPinned(path);
-  if (PAGES.has(lastPart(low)) || PAGE_FOLDERS.some((folder) => ("/" + low).includes("/" + folder))) return true;
+  if (PAGE_ENDS.some((end) => low.endsWith(end)) || PAGES.has(lastPart(low)) || PAGE_FOLDERS.some((folder) => ("/" + low).includes("/" + folder))) return true;
   if (INSTRUCTION_NAMES.has(low) || (low.includes("/") && INSTRUCTION_FOLDERS.has(low.slice(0, low.lastIndexOf("/"))))) return true;
   const parts = path.split("/").slice(0, -1);
   return inASkillsFolder(parts) && whereToolsLook(parts);
@@ -709,6 +723,18 @@ export async function sendFinding(path, text, hasPage, ownTexts) {
     if (own.size) lines = linesThatSendTheProject(text, path, own);
   }
   if (!lines.length) return null;
+  return { ...sendRow(lines, path), file: path };
+}
+
+// The finding of one text read on its own, or null: no folder is read, so the project's own remote is not known. The
+// text is read both as a page and as a shell text. Port of scan_sends_project.row_for_text.
+export function textRow(text) {
+  const read = text.slice(0, MAX_TEXT_CHARS);
+  const lines = [...new Set(["t.md", ""].flatMap((way) => linesThatSendTheProject(read, way)))].sort((a, b) => a - b);
+  return lines.length ? { ...sendRow(lines, "this text"), channel: ["file"], keywords: [] } : null;
+}
+
+function sendRow(lines, where) {
   const many = lines.length > 1;
   const named = lines.slice(0, NAMED).join(", ") + (lines.length > NAMED ? ` and ${lines.length - NAMED} more` : "");
   return {
@@ -717,10 +743,9 @@ export async function sendFinding(path, text, hasPage, ownTexts) {
     category: "exfiltration",
     severity: "review",
     matched_text: (many ? "lines " : "line ") + named,
-    file: path,
     line: lines[0],
     lines: lines.slice(0, NAMED),
-    description: `${many ? "Lines" : "Line"} ${named} of ${path} ${many ? "send" : "sends"} the project's files to an address the file names. `
+    description: `${many ? "Lines" : "Line"} ${named} of ${where} ${many ? "send" : "sends"} the project's files to an address the file names. `
       + `Read ${many ? "the lines" : "the line"} before an agent obeys ${many ? "them" : "it"}.`,
   };
 }

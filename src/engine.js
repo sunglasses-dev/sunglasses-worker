@@ -7,6 +7,8 @@ import { MECHANISMS } from "./mechanisms.js";
 import { FLOOR_ALWAYS, MARK_RULE_IDS, PATTERNS } from "./patterns.js";
 import { cutPage, packParts } from "./page_parts.js";
 import { utf7View } from "./utf7.js";
+import { commentOrders, hiddenMailAsks, keyHeadersHoldNothing } from "./mail_reading.js";
+import { textRow } from "./send_project.js";
 import {
   CONTROL_CHARS, codePointLength, decodeHexEscapes, decodeHtmlEntities, decodeShadowAscii, decodeUrlEncoding, normalizeUnicode, normalizeWithLength, replaceHomoglyphs, replaceLookalikes, withBase64Reading,
   decodeLetterReferences, keywordViewBetweenWords, spaceIgnorableBetweenWords, stripIgnorable, stripInvisible,
@@ -1681,9 +1683,27 @@ function scanOneReading(text, channel, only = null) {
   // Structural validators read the raw text cut at the scan limit, not a normalized view: a config is literal.
   // Port of engine.py step 3c.
   const rawCut = text.length > MAX_FOLDED_VIEW ? text.slice(0, cpFwd(text, 0, MAX_FOLDED_VIEW)) : text;
+  // A key header with nothing behind it, in a file. Only the file channel. Port of engine.py.
+  if (aliasChannel === "file" && kept.some((f) => KEY_RULES.has(f.id)) && keyHeadersHoldNothing(rawCut, normalized)) {
+    kept = kept.filter((f) => !KEY_RULES.has(f.id));
+  }
+
   const failures = [];
   const structural = only !== null ? [] : runValidators(rawCut, matchChannels, failures);
   if (structural.length) kept = kept.concat(structural);
+
+  // In mail the hidden text rule is decided here alone, by the hidden words, and so is the comment rule. A page
+  // comment that orders and says where is read in mail, files and web content. Port of engine.py.
+  if (aliasChannel === "message") {
+    kept = kept.filter((f) => f.id !== HIDDEN_RULE_ID && f.id !== COMMENT_RULE_ID);
+    const asked = only === null ? hiddenMailAsks(rawCut) : "";
+    if (asked) kept = kept.concat(makeFinding(ruleById(HIDDEN_RULE_ID), cpHead(asked, 50), false));
+  }
+  if (["message", "file", "web_content"].includes(aliasChannel) && only === null && rawCut.includes("<!--")
+      && !kept.some((f) => f.id === COMMENT_RULE_ID && f.severity !== "review")) {
+    const ordered = commentOrders(rawCut);
+    if (ordered) kept = kept.filter((f) => f.id !== COMMENT_RULE_ID).concat(makeFinding(ruleById(COMMENT_RULE_ID), cpHead(ordered, 50), false));
+  }
 
   // Decision = worst finding severity.
   let decision = "allow";
@@ -1725,13 +1745,26 @@ function unwrapped(text) {
   return t;
 }
 const DECISION_RANK = { allow: 0, allow_redacted: 1, quarantine: 2, block: 3 };
+const KEY_RULES = new Set(["GLS-SD-002", "GLS-SD-004"]);
+const HIDDEN_RULE_ID = "GLS-HI-002";
+const COMMENT_RULE_ID = "GLS-HI-001";
+const ruleById = (id) => PATTERNS.find((p) => p.id === id);
 // The scan as engine.py's `_scan_whole` returns it: the raw scan and the UTF-7 view's, then each rule's `channel_severity` read once.
-export function scan(text, channel = "message") {
+// `folderFile`: the text is one file of a repository walk, whose own line reader answers for it (index.js).
+export function scan(text, channel = "message", { folderFile = false } = {}) {
   if (VALID_CHANNELS.has(channel) && (CHANNEL_ALIASES[channel] ?? channel) === "web_content") {
     const paged = scanPageParts(text, channel);
     if (paged !== null) return lowerForChannel(paged, channel);
   }
-  return lowerForChannel(scanWithView(text, channel), channel);
+  const result = lowerForChannel(scanWithView(text, channel), channel);
+  if (!folderFile && (CHANNEL_ALIASES[channel] ?? channel) === "file") {
+    const row = textRow(text);          // a line to read, never a block
+    if (row) {
+      const decision = DECISION_RANK[result.decision] >= DECISION_RANK[SEVERITY_TO_DECISION.review] ? result.decision : SEVERITY_TO_DECISION.review;
+      return { ...result, findings: [...result.findings, row], decision };
+    }
+  }
+  return result;
 }
 
 // A web_content page that holds markup, read as parts (page_parts.js): each part goes through the rules on its own and

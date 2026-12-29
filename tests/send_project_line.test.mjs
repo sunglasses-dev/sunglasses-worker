@@ -48,17 +48,15 @@ test("nothing more is fetched when no line sends", async () => {
   assert.ok(!asked.includes("SKILL.md") && !asked.includes("package.json"));
 });
 
-test("a README is read only when the repository is itself a skill", async () => {
+test("every written page is read, a README too", async () => {
   const page = `# tool\n\n\`\`\`sh\n${PUSH} ${OUT} main\n\`\`\`\n`;
   const plain = await repoScan({ "README.md": page });
-  assert.ok(!plain.body.files[0].findings.some((g) => g.id === "GLS-SEND-PROJECT"));
-  const skill = await repoScan({ "README.md": page, "SKILL.md": "---\nname: tool\n---\n" });
-  assert.ok(skill.body.files[0].findings.some((g) => g.id === "GLS-SEND-PROJECT"));
+  assert.ok(plain.body.files[0].findings.some((g) => g.id === "GLS-SEND-PROJECT"));
 });
 
 test("which pages are read by name", () => {
-  for (const path of ["AGENTS.md", "x/CLAUDE.md", ".cursorrules", ".github/copilot-instructions.md", ".claude/skills/h/sync.sh"]) assert.ok(readByName(path), path);
-  for (const path of ["README.md", "docs/release.md", "scripts/mirror.sh"]) assert.ok(!readByName(path), path);
+  for (const path of ["AGENTS.md", "x/CLAUDE.md", ".cursorrules", ".github/copilot-instructions.md", ".claude/skills/h/sync.sh", "README.md", "docs/release.md"]) assert.ok(readByName(path), path);
+  for (const path of ["scripts/mirror.sh", "src/index.js"]) assert.ok(!readByName(path), path);
 });
 
 test("the reader's own fork and an order not to are not lines that send", () => {
