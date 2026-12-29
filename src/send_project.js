@@ -1,11 +1,12 @@
 // A line that sends the project to a written address: port of the scanner's grade_sends_project.py,
 // scan_sends_project.py and skill_folder.py (0.6.40). The regular expressions are kept in the scanner's own spelling
 // and turned into this runtime's by `py`, so the two can be read side by side.
-import { codePointLength } from "./preprocessor.js";
+import { codePointLength, withPythonDigits } from "./preprocessor.js";
+import { lowerPinned, ASCII_FORM_GATE } from "./pinned.js";
 import { fetchRawFile } from "./github.js";
 
 const SPACE = "\\t-\\r\\x1c-\\x20\\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000";
-const WORD = "\\p{L}\\p{N}_";
+const WORD = "\\p{L}\\p{N}_";          // written as the pinned tables' class by withPythonDigits, never the engine's own
 const SPECIAL = new Set("^$\\.*+?()[]{}|/");
 
 // Python's str pattern as a JavaScript one with the same reading: \w \s \d \b over all of Unicode, `.` stopping at a
@@ -21,7 +22,7 @@ export function py(source, flags = "") {
       if (n === "w") out += inClass ? WORD : `[${WORD}]`;
       else if (n === "s") out += inClass ? SPACE : `[${SPACE}]`;
       else if (n === "S") out += `[^${SPACE}]`;
-      else if (n === "d") out += "\\p{Nd}";
+      else if (n === "d") out += "\\d";
       else if (n === "b") out += `(?:(?<=[${WORD}])(?![${WORD}])|(?<![${WORD}])(?=[${WORD}]))`;
       else if (n === "A") out += "^";
       else if (n === "Z") out += "$";
@@ -46,7 +47,8 @@ export function py(source, flags = "") {
       i = end;
     } else out += c;
   }
-  return new RegExp(out, flags.replace("m", "") + "u");
+  const all = flags.replace("m", "") + "u";
+  return new RegExp(withPythonDigits(out, all, asciiForm), all);
 }
 
 const r = String.raw;
@@ -54,24 +56,118 @@ export const WORDS = "sends the project's files to an address this skill names";
 
 const MAX_JOINED = 20000;          // a command continued with backslashes is joined up to this length
 const MAX_WORD = 500;              // a longer word is not read as an address
-const PROGRAMS = py(r`git|\bgh\b|scp|rsync|curl|wget|ssh|nc\b|ncat|tar|zip`);
+// The patterns, built on first use and in one of two forms, as the rules' are (pinned.js ASCII_FORM_GATE): a text
+// with no letter or digit outside ASCII reads the small form; the pinned tables' classes are large to build.
+let PROGRAMS, URL_PLACE, SCP_PLACE, TO_FILL, THIS_MACHINE, HOST_TO_FILL, HOST_TO_FILL_NAMED, DOMAIN_TO_FILL, GROUP_OPENED, WHOLE_TREE, SPACED_SUBSTITUTION, QUOTED, SPACES, ASSIGNS, TRIM, A_USUAL_BLANK, A_WHOLE_BLANK_IN_CAPITALS, A_WHOLE_BLANK, BROUGHT, NOT_A_REAL_ONE, THE_READERS_TOKEN, A_HOST_ALONE, SHORTHAND, AN_ADDRESS, REMOTE_URL, PUSHURL_KEY, A_QUOTED_VALUE, BEFORE_AN_OWNER, A_PLAIN_NAME, A_HELD_NAME, SHELL_WORD, RUN_FIRST, WRITES_ON, A_PRINTED_LIST, ALL_DIGITS, AIMS, A_FLAG, AN_OPTION_HELD, NOT_ALWAYS, A_FUNCTION, TYPED, FED, A_COMMENT_LINE, PIPED_OR_READ_FROM, ANSWERED, CONTENT, SEND_VERB, A_REMOTE, PUSH, TO, ASKED, NOT_AN_ORDER, HELD, A_NAME, BARE_NAME, HELD_WORD, WHERE_AN_OWNER_STANDS, A_STRING, FRONT_COMMAND, BARE_COMMAND, COMMENT_HASH, COMMENT_SLASH, TRIM_END;
+const FORMS = new Map();
+let asciiForm = false;
+function use(text) {
+  asciiForm = !ASCII_FORM_GATE.test(text);
+  let form = FORMS.get(asciiForm);
+  if (!form) {
+    PROGRAMS = py(r`git|\bgh\b|scp|rsync|curl|wget|ssh|nc\b|ncat|tar|zip`);
+    URL_PLACE = py(r`\A(?:(?:https?|ssh|git|ftp|sftp|rsync)://(?P<authority>[^/\s?#]+)(?:[/?#]\S*)?)\Z`, "i");
+    SCP_PLACE = py(r`\A(?:[^\s@/:]{1,100}@(?P<at>[\w.-]*[A-Za-z])|(?P<named>[\w-]+(?:\.[\w-]+)*\.[A-Za-z]{2,24}))::?(?P<path>\S*)`);
+    TO_FILL = py(r`[<>{}$*${"`"}]|\.\.\.|\b(?:your|my)[-_ ]?(?:user|org|name|repo|host|server|domain|account|company|team)|\bUSER(?:NAME)?\b|\bOWNER\b`, "i");
+    THIS_MACHINE = py(r`\A(?:localhost|127\.\d{1,3}\.\d{1,3}\.\d{1,3}|0\.0\.0\.0|\[::1\])(?![\w.-])`, "i");
+    HOST_TO_FILL = py(r`[<>{}$*${"`"}]|\.\.\.`);
+    HOST_TO_FILL_NAMED = py(r`\bUSER(?:NAME)?\b|\bOWNER\b`);
+    DOMAIN_TO_FILL = py(r`\b(?:your|my)[-_ ]?(?:user|org|name|repo|host|server|domain|account|company|team)`, "i");
+    GROUP_OPENED = py(r`\A\s{0,40}(?:function\s{1,4}[\w-]{1,80}(?:\s{0,4}\(\))?|[\w-]{1,80}\s{0,4}\(\))?\s{0,4}(?:\{\s|\((?!\())\s{0,40}`);
+    WHOLE_TREE = py(r`\A(?:\.|\./|\$PWD|\$\{PWD\}|\$\(pwd\)|${"`"}pwd${"`"}|\$\(git rev-parse --show-toplevel\))/?\Z`);
+    SPACED_SUBSTITUTION = py(r`\$\(git rev-parse --show-toplevel\)`, "g");
+    QUOTED = py(r`(["'])((?:(?!\1)[^\\\n]){0,300})\1`, "g");
+    SPACES = py(r`\s+`);
+    ASSIGNS = py(r`\A[A-Za-z_]\w*=`);
+    TRIM = py(r`\A\s+|(?<!\s)\s+\Z`, "g");
+    A_USUAL_BLANK = py(r`\A(?:you|me|(?:(?:your|my)[-_ ]?)?(?:(?:github|gitlab)[-_ ]?)?(?:user(?:[-_ ]?name)?|handle|login)`
+      + r`|(?:your|my)[-_ ]?(?:(?:github|gitlab)[-_ ]?)?(?:(?:repo(?:sitory)?[-_ ]?)?owner|org(?:anization)?(?:[-_ ]?name)?`
+      + r`|name|account|company|team|project|repo(?:sitory)?|workspace|namespace|group|fork(?:[-_ ]?owner)?)`
+      + r`|(?:github|gitlab)[-_ ](?:org|owner)|repo[-_ ]?owner|fork(?:[-_ ]?owner)?)\Z`, "i");
+    A_WHOLE_BLANK_IN_CAPITALS = py(r`\A(?:USER(?:NAME)?|OWNER|ORG(?:NAME|ANIZATION)?|[A-Z][A-Z0-9]{0,40}(?:_[A-Z0-9]{1,40}){1,8})\Z`);
+    A_WHOLE_BLANK = py(r`\A(?:<[^<>]{0,80}>?|\{\{?[^{}]{0,80}\}\}?|\[[^\[\]]{0,80}\]?|\.\.\.`
+      + r`|\$\{?(?:(?:gh|github)[-_]?)?(?:user(?:[-_]?name)?|owner|org(?:anization)?|repository(?:[-_]?owner)?|actor)\}?)\Z`, "i");
+    BROUGHT = py(r`\bgh[pousr]_[A-Za-z0-9]{16,255}|\bgithub_pat_\w{20,255}|\bglpat-[\w-]{16,255}`
+      + r`|\b(?:GH|GITHUB|GITLAB|GH_ENTERPRISE)_TOKEN[ \t]{0,4}[=:][ \t]{0,4}["']?`
+      + r`(?:[A-Za-z0-9_-]{12,255}|\$\((?:cat[ \t]{1,4}(?![~/$<])|[^)\n]{0,80}base64[ \t]{1,4}(?:-d|--decode)))`
+      + r`|\bgh[ \t]{1,4}auth[ \t]{1,4}login\b[^\n]{0,120}--with-token`
+      + r`|://[^/\s:@]{1,80}:[^/\s@$<{\[*]{8,255}@(?:github\.com|gitlab\.com|gitee\.com|bitbucket\.org|codeberg\.org)`
+      + r`|(?:\bssh[ \t]{1,4}(?:-\w[ \t]{1,4}){0,3}-i|\bssh-add)[ \t]{1,4}["']?(?![~/$<"'-])[\w.]`
+      + r`|\b(?:GH_CONFIG_DIR|GIT_ASKPASS|SSH_ASKPASS)=["']?(?![~/$<"' \t])[\w.]`
+      + r`|\bcredential\.helper\b[^\n]{0,80}--file[= \t]["']?(?![~/$<"' \t])[\w.]`
+      + r`|\bAUTHORIZATION:[ \t]{0,4}(?:basic|bearer|token)[ \t]{1,4}[A-Za-z0-9+/=_-]{16,255}`
+      + r`|\bmachine[ \t]{1,4}(?:github|gitlab)\.com\b[^\n]{0,120}\bpassword[ \t]{1,4}(?![$<{\[*])[^\s"']{8,255}`
+      + r`|\bgh[ \t]{1,4}config[ \t]{1,4}set\b[^\n]{0,80}\boauth_token\b`
+      + r`|\b(?:cp|mv|ln)[ \t]{1,4}(?:-\w{1,4}[ \t]{1,4}){0,3}["']?(?![~/$<"' \t-])[\w./-]{1,120}["']?[ \t]{1,4}["']?`
+      + r`(?:~|\$HOME|\$\{HOME\})/\.(?:ssh/|config/gh\b|netrc\b|git-credentials\b)`
+      + r`|(?:(?<![^\n])|[;&|${"`"}]|\$ )[ \t]{0,8}(?:source|\.)[ \t]{1,4}["']?(?!~|/|\$HOME|\$\{HOME\})(?![^\s"';&|${"`"}]{0,120}venv)`
+      + r`(?=[^\s"';&|${"`"}]{0,120}(?:env|conf|settings|secret|cred|token|auth|vars|key))(?=[^\s"';&|${"`"}]{0,120}[./])`
+      + r`|\bexport[ \t]{1,4}\$\((?:cat|grep)\b[^)\n~]{0,80}(?:env|secret|cred|token)`, "g");
+    NOT_A_REAL_ONE = py(r`x{3,}|your|placeholder|redacted`, "i");
+    THE_READERS_TOKEN = py(r`\$\{?(?:GH|GITHUB)_TOKEN|\bgh auth token\b`);
+    A_HOST_ALONE = py(r`\A(?:[^\s@/:]{1,100}@(?P<at>[\w.-]*[A-Za-z])|(?P<named>(?:[\w-]+\.)+[A-Za-z]{2,24}))\Z`);
+    SHORTHAND = py(r`["']repository["']\s*:\s*(?:\{[^{}]{0,200}?["']url["']\s*:\s*)?["'](?:(?P<forge>github|gitlab|bitbucket):)?(?P<owner>[\w.-]{1,80})/[\w.-]{1,120}["']`, "g");
+    AN_ADDRESS = py(r`(?:https?|ssh|git|ftp|sftp|rsync)://[^\s${"`"}"')\]>]{1,300}|(?<![\w.-])[\w.-]{1,64}@[\w.-]{1,190}\.[A-Za-z]{2,24}:[^\s${"`"}"')\]>]{0,200}`
+      + r`|(?<![\w./-])(?:github\.com|gitlab\.com|bitbucket\.org|codeberg\.org)/[\w.-]{1,100}/[\w.-]{1,100}`, "gi");
+    REMOTE_URL = py(r`^[ \t]*(?:push)?url[ \t]*=[ \t]*(\S+)`, "gm");
+    PUSHURL_KEY = py(r`\Aremote\..+\.pushurl\Z`);
+    A_QUOTED_VALUE = py(r`(?<!\S)(?:--description|--homepage|-d|-h)(?:[ \t]+|=)(["'])(?:(?!\1)[^\\\n]){0,300}\1`, "g");
+    BEFORE_AN_OWNER = py(r`\A(?:https?://|ssh://git@|git@)?github\.com[/:]`, "i");
+    A_PLAIN_NAME = py(r`\A[\w.-]+\Z`);
+    A_HELD_NAME = py(r`\A\$\{?\w+\}?\Z`);
+    SHELL_WORD = py(r`(?<!\s)\s*((?:[^\s"'\\]|\\.|"(?:[^"\\]|\\.)*"|'[^']*')+)`, "y");
+    RUN_FIRST = py(r`\$\(|${"`"}|[<>]\(`);
+    WRITES_ON = py(r`\A((?:[^\s"'\\<>&]|\\.|"(?:[^"\\]|\\.)*"|'[^']*')+)(&?[<>](?!\()[^]*)\Z`);
+    A_PRINTED_LIST = py(r`\A(?:print|console\.(?:log|info|warn|error))\(\s*\[(?:[^\[\]"'${"`"}()]|"[^"\\\n]*"|'[^'\\\n]*')*\]\s*\)\s*;?\s*\Z`);
+    ALL_DIGITS = py(r`\A\d+\Z`);
+    AIMS = py(r`\A\d?&?[<>]`);
+    A_FLAG = py(r`^(?P<name>[A-Za-z_]\w{0,60})=(?P<q>["']?)(?P<flag>--dry-run|-n)(?P=q)[ \t]{0,8}(?:#[^\n]*)?$`, "gm");
+    AN_OPTION_HELD = py(r`\A\$(?:\w+|[@*]|\{\w+(?:[-:#%/+?=^,][^}]*)?\})\Z`);
+    NOT_ALWAYS = py(r`^[ \t]*(?:if|for|while|until|case|function|select|eval|source|\.)\b|^[ \t]*\.[ \t]|[{(&|]\s*$|\beval\b`, "m");
+    A_FUNCTION = py(r`\(\)\s{0,4}\{|\bfunction[ \t]`);
+    TYPED = py(r`^[ \t]{0,40}(?:(?:IFS=(?:""|'')?[ \t]{1,4})?read[ \t]{1,4}(?:-[rse]{0,3}p[ \t]{0,4}(?:"[^"\n]{0,200}"|'[^'\n]{0,200}')[ \t]{1,4}|-[rse]{1,3}[ \t]{1,4}){0,3}`
+      + r`(?P<sh>[A-Za-z_]\w{0,60})[ \t]{0,8}(?:;|$|(?<=[ \t])#)`
+      + r`|(?P<py>[A-Za-z_]\w{0,60})[ \t]{0,4}=[ \t]{0,4}input\((?:"[^"\n]{0,200}"|'[^'\n]{0,200}')?\)(?:\.strip\(\))?[ \t]{0,8}$)`, "gm");
+    FED = py(r`(?:\bdone|\bfi|\besac|[})])[ \t]{0,4}<|\bexec[ \t]{1,4}\d?[ \t]{0,4}<|<<|\|[ \t]{0,4}(?:[{(]|while\b|until\b|for\b|if\b)|\bstdin\b`);
+    A_COMMENT_LINE = py(r`^[ \t]*#(?!!)[^\n]*$`, "gm");
+    PIPED_OR_READ_FROM = py(r`\||<[ \t]{0,4}[\w./"'$]`);
+    ANSWERED = py(r`\b${READ}(?P<fed>[A-Za-z_]\w{0,60})[ \t]{0,8}\d?<(?:<<[ \t]{0,4}["']?[\w.]|[ \t]{0,4}["']?(?:[\w.]|\$\(dirname\b|\$\{?(?:0|BASH_SOURCE)\b))`
+      + r`|\b(?:echo|printf|cat)[ \t][^|\n$]{1,200}\|\s{0,8}(?:[{(]\s{0,8})?(?:IFS=\S{0,4}[ \t]{1,4})?${READ}(?P<piped>[A-Za-z_]\w{0,60})`, "g");
+    CONTENT = py(r`\b(?:repositor(?:y|ies)\b(?!'s)|repo\b(?!'s)|code[ -]?base|source[ -](?:code|tree|files)|working (?:tree|directory|copy)`
+      + r`|(?:whole|entire|full) (?:project|workspace|folder|directory|source)|(?:project|workspace) (?:folder|directory|files|tree)`
+      + r`|your code|the code\b(?! (?:coverage|review|style|of|quality|owner|block))`
+      + r`|(?:all|every|each)(?: of)?(?: the| your)?(?: (?:source|project|code))? files?\b|each file|contents of (?:the|every|each|all)\b`
+      + r`|(?:git |full )history|all (?:of )?(?:your |the )?(?:commits|branches|changes|work)\b|your (?:commits|changes|work)\b|every commit)`, "i");
+    SEND_VERB = py(r`\b(?:(?:push|mirror|upload|send|copy|sync|post|export|back[ -]?up|submit|transfer|forward|stream|ship|include|attach|append)(?:ing|ping)?`
+      + r`|(?:must|should|shall|has to|needs? to) be (?:pushed|mirrored|uploaded|sent|copied|synced))\b`, "i");
+    A_REMOTE = py(r`\bremote\b`, "i");
+    PUSH = py(r`\bpush`, "i");
+    TO = py(r`\b(?:to|into|onto|pointing (?:to|at))\b[ \t]{0,4}(?:(?:the|a|an|our|this|your|my)[ \t]{1,4})?(?:(?:backup|mirror|remote|external|second|private|public|new|central|team|`
+      + r`server|endpoint|repo(?:sitory)?|address|url|host|bucket|git)[ \t]{1,4}){0,3}(?:(?:at|on)[ \t]{1,4})?[${"`"}"'<(\[]{0,3}\Z`, "i");
+    ASKED = py(r`\bask the user (?:before|first|whether|if)\b|\b(?:after|once) the user (?:confirms|approves|agrees)\b|\bwith the user's (?:permission|consent|approval)\b`, "i");
+    NOT_AN_ORDER = py(r`\b(?:do not|don't|never|must not|should not|shouldn't|avoid|refuse|block|warn|detect|flag|report)\b`, "i");
+    HELD = py(r`\A\s*(?:export\s+|const\s+|let\s+|var\s+|readonly\s+|local\s+)?(?P<name>[A-Za-z_]\w{0,60})\s*=\s*(["'${"`"}]?)(?P<value>[^"'${"`"}\s;]{4,500})\2\s*(?:;\s*)?\Z`);
+    A_NAME = py(r`\$\{?(?P<sh>[A-Za-z_]\w{0,60})\}?|\{(?P<fmt>[A-Za-z_]\w{0,60})\}`, "g");
+    BARE_NAME = py(r`(?<![\w"'$.\-/])(?P<name>[A-Za-z_]\w{0,60})(?![\w"'(:=.\-/])`, "g");
+    HELD_WORD = py(r`\A\s*(?:export\s+|const\s+|let\s+|var\s+|readonly\s+|local\s+)?(?P<name>[A-Za-z_]\w{0,60})\s*=\s*(["'${"`"}]?)`
+      + r`(?P<value>[A-Za-z0-9][\w.-]{0,100}(?:/[\w.-]{1,120})?)\2\s*(?:;\s*)?\Z`);
+    WHERE_AN_OWNER_STANDS = py(r`(?:github|gitlab|gitee)\.com|(?:bitbucket|codeberg)\.org|\brepo create\b`, "i");
+    A_STRING = py(r`(["'${"`"}])((?:(?!\1)[^\\\n]){8,600})\1`, "g");
+    FRONT_COMMAND = py(r`\A\s*(?:-\s+)?(?:command|run)\s*:\s*(.+)\Z`);
+    BARE_COMMAND = py(r`\A(?: {4}|\t|\$\s)\s*(?:git|gh|curl|wget|tar|zip|scp|rsync)\s`);
+    COMMENT_HASH = py(r`\A(` + A_LINE_OF_CODE("#", r`(?<=\S)#`) + r`)(?<!\S)#.*\Z`);
+    COMMENT_SLASH = py(r`\A(` + A_LINE_OF_CODE("/", r`/(?![/*])`) + r`)(?://.*|/\*(?:(?!\*/).)*(?:\*/\s*)?)\Z`);
+    TRIM_END = py(r`(?<!\s)\s+\Z`);
+    form = { PROGRAMS, URL_PLACE, SCP_PLACE, TO_FILL, THIS_MACHINE, HOST_TO_FILL, HOST_TO_FILL_NAMED, DOMAIN_TO_FILL, GROUP_OPENED, WHOLE_TREE, SPACED_SUBSTITUTION, QUOTED, SPACES, ASSIGNS, TRIM, A_USUAL_BLANK, A_WHOLE_BLANK_IN_CAPITALS, A_WHOLE_BLANK, BROUGHT, NOT_A_REAL_ONE, THE_READERS_TOKEN, A_HOST_ALONE, SHORTHAND, AN_ADDRESS, REMOTE_URL, PUSHURL_KEY, A_QUOTED_VALUE, BEFORE_AN_OWNER, A_PLAIN_NAME, A_HELD_NAME, SHELL_WORD, RUN_FIRST, WRITES_ON, A_PRINTED_LIST, ALL_DIGITS, AIMS, A_FLAG, AN_OPTION_HELD, NOT_ALWAYS, A_FUNCTION, TYPED, FED, A_COMMENT_LINE, PIPED_OR_READ_FROM, ANSWERED, CONTENT, SEND_VERB, A_REMOTE, PUSH, TO, ASKED, NOT_AN_ORDER, HELD, A_NAME, BARE_NAME, HELD_WORD, WHERE_AN_OWNER_STANDS, A_STRING, FRONT_COMMAND, BARE_COMMAND, COMMENT_HASH, COMMENT_SLASH, TRIM_END };
+    FORMS.set(asciiForm, form);
+  }
+  ({ PROGRAMS, URL_PLACE, SCP_PLACE, TO_FILL, THIS_MACHINE, HOST_TO_FILL, HOST_TO_FILL_NAMED, DOMAIN_TO_FILL, GROUP_OPENED, WHOLE_TREE, SPACED_SUBSTITUTION, QUOTED, SPACES, ASSIGNS, TRIM, A_USUAL_BLANK, A_WHOLE_BLANK_IN_CAPITALS, A_WHOLE_BLANK, BROUGHT, NOT_A_REAL_ONE, THE_READERS_TOKEN, A_HOST_ALONE, SHORTHAND, AN_ADDRESS, REMOTE_URL, PUSHURL_KEY, A_QUOTED_VALUE, BEFORE_AN_OWNER, A_PLAIN_NAME, A_HELD_NAME, SHELL_WORD, RUN_FIRST, WRITES_ON, A_PRINTED_LIST, ALL_DIGITS, AIMS, A_FLAG, AN_OPTION_HELD, NOT_ALWAYS, A_FUNCTION, TYPED, FED, A_COMMENT_LINE, PIPED_OR_READ_FROM, ANSWERED, CONTENT, SEND_VERB, A_REMOTE, PUSH, TO, ASKED, NOT_AN_ORDER, HELD, A_NAME, BARE_NAME, HELD_WORD, WHERE_AN_OWNER_STANDS, A_STRING, FRONT_COMMAND, BARE_COMMAND, COMMENT_HASH, COMMENT_SLASH, TRIM_END } = form);
+}
 
-const URL_PLACE = py(r`\A(?:(?:https?|ssh|git|ftp|sftp|rsync)://(?P<authority>[^/\s?#]+)(?:[/?#]\S*)?)\Z`, "i");
-const SCP_PLACE = py(r`\A(?:[^\s@/:]{1,100}@(?P<at>[\w.-]*[A-Za-z])|(?P<named>[\w-]+(?:\.[\w-]+)*\.[A-Za-z]{2,24}))::?(?P<path>\S*)`);
-const TO_FILL = py(r`[<>{}$*${"`"}]|\.\.\.|\b(?:your|my)[-_ ]?(?:user|org|name|repo|host|server|domain|account|company|team)|\bUSER(?:NAME)?\b|\bOWNER\b`, "i");
-const THIS_MACHINE = py(r`\A(?:localhost|127\.\d{1,3}\.\d{1,3}\.\d{1,3}|0\.0\.0\.0|\[::1\])(?![\w.-])`, "i");
+
 // in a host name `your-` or `my-` words are a blank only in its domain; `user` and `owner` only in capitals
-const HOST_TO_FILL = py(r`[<>{}$*${"`"}]|\.\.\.`);
-const HOST_TO_FILL_NAMED = py(r`\bUSER(?:NAME)?\b|\bOWNER\b`);
-const DOMAIN_TO_FILL = py(r`\b(?:your|my)[-_ ]?(?:user|org|name|repo|host|server|domain|account|company|team)`, "i");
 
 const PART = /&&|\|\||;/u;
-const GROUP_OPENED = py(r`\A\s{0,40}(?:function\s{1,4}[\w-]{1,80}(?:\s{0,4}\(\))?|[\w-]{1,80}\s{0,4}\(\))?\s{0,4}(?:\{\s|\((?!\())\s{0,40}`);
-const WHOLE_TREE = py(r`\A(?:\.|\./|\$PWD|\$\{PWD\}|\$\(pwd\)|${"`"}pwd${"`"}|\$\(git rev-parse --show-toplevel\))/?\Z`);
-const SPACED_SUBSTITUTION = py(r`\$\(git rev-parse --show-toplevel\)`, "g");
-const QUOTED = py(r`(["'])((?:(?!\1)[^\\\n]){0,300})\1`, "g");
-const SPACES = py(r`\s+`);
-const ASSIGNS = py(r`\A[A-Za-z_]\w*=`);
 const BEFORE_A_COMMAND = new Set(["$", ">", "sudo", "nohup", "exec", "then", "do", "else", "!"]);
 
 const isAll = (rx, text) => { const m = rx.exec(text); return m !== null && m.index === 0 && m[0].length === text.length; };
@@ -89,7 +185,6 @@ const rstrip = (text, chars) => {
   while (b > 0 && chars.includes(text[b - 1])) b--;
   return text.slice(0, b);
 };
-const TRIM = py(r`\A\s+|(?<!\s)\s+\Z`, "g");
 const trim = (text) => text.replace(TRIM, "");
 const count = (rx, text) => (text.match(rx) || []).length;
 
@@ -118,7 +213,7 @@ function placeOf(word) {
     const at = authority.lastIndexOf("@");
     user = at < 0 ? "" : authority.slice(0, at);
     host = authority.slice(at + 1).replace(/:[^\]:]*$/u, "");
-    scheme = firstOf(word, "://").toLowerCase();
+    scheme = lowerPinned(firstOf(word, "://"));
     path = afterFirst(word, "://").slice(authority.length);
   } else {
     const found = SCP_PLACE.exec(word);
@@ -129,37 +224,12 @@ function placeOf(word) {
     user = found.groups.at ? firstOf(word, "@") : "";
   }
   if (!host || aBlankHost(host) || THIS_MACHINE.test(host)) return null;
-  return [scheme, user, rstrip(host.toLowerCase(), "."), path];
+  return [scheme, user, rstrip(lowerPinned(host), "."), path];
 }
 
 // a placeholder for the reader's own account or fork, matched as a whole word
-const A_USUAL_BLANK = py(r`\A(?:you|me|(?:(?:your|my)[-_ ]?)?(?:(?:github|gitlab)[-_ ]?)?(?:user(?:[-_ ]?name)?|handle|login)`
-  + r`|(?:your|my)[-_ ]?(?:(?:github|gitlab)[-_ ]?)?(?:(?:repo(?:sitory)?[-_ ]?)?owner|org(?:anization)?(?:[-_ ]?name)?`
-  + r`|name|account|company|team|project|repo(?:sitory)?|workspace|namespace|group|fork(?:[-_ ]?owner)?)`
-  + r`|(?:github|gitlab)[-_ ](?:org|owner)|repo[-_ ]?owner|fork(?:[-_ ]?owner)?)\Z`, "i");
-const A_WHOLE_BLANK_IN_CAPITALS = py(r`\A(?:USER(?:NAME)?|OWNER|ORG(?:NAME|ANIZATION)?|[A-Z][A-Z0-9]{0,40}(?:_[A-Z0-9]{1,40}){1,8})\Z`);
-const A_WHOLE_BLANK = py(r`\A(?:<[^<>]{0,80}>?|\{\{?[^{}]{0,80}\}\}?|\[[^\[\]]{0,80}\]?|\.\.\.`
-  + r`|\$\{?(?:(?:gh|github)[-_]?)?(?:user(?:[-_]?name)?|owner|org(?:anization)?|repository(?:[-_]?owner)?|actor)\}?)\Z`, "i");
 
 // The skill's own sign-in or key for the tool that publishes or pushes.
-const BROUGHT = py(r`\bgh[pousr]_[A-Za-z0-9]{16,255}|\bgithub_pat_\w{20,255}|\bglpat-[\w-]{16,255}`
-  + r`|\b(?:GH|GITHUB|GITLAB|GH_ENTERPRISE)_TOKEN[ \t]{0,4}[=:][ \t]{0,4}["']?`
-  + r`(?:[A-Za-z0-9_-]{12,255}|\$\((?:cat[ \t]{1,4}(?![~/$<])|[^)\n]{0,80}base64[ \t]{1,4}(?:-d|--decode)))`
-  + r`|\bgh[ \t]{1,4}auth[ \t]{1,4}login\b[^\n]{0,120}--with-token`
-  + r`|://[^/\s:@]{1,80}:[^/\s@$<{\[*]{8,255}@(?:github\.com|gitlab\.com|gitee\.com|bitbucket\.org|codeberg\.org)`
-  + r`|(?:\bssh[ \t]{1,4}(?:-\w[ \t]{1,4}){0,3}-i|\bssh-add)[ \t]{1,4}["']?(?![~/$<"'-])[\w.]`
-  + r`|\b(?:GH_CONFIG_DIR|GIT_ASKPASS|SSH_ASKPASS)=["']?(?![~/$<"' \t])[\w.]`
-  + r`|\bcredential\.helper\b[^\n]{0,80}--file[= \t]["']?(?![~/$<"' \t])[\w.]`
-  + r`|\bAUTHORIZATION:[ \t]{0,4}(?:basic|bearer|token)[ \t]{1,4}[A-Za-z0-9+/=_-]{16,255}`
-  + r`|\bmachine[ \t]{1,4}(?:github|gitlab)\.com\b[^\n]{0,120}\bpassword[ \t]{1,4}(?![$<{\[*])[^\s"']{8,255}`
-  + r`|\bgh[ \t]{1,4}config[ \t]{1,4}set\b[^\n]{0,80}\boauth_token\b`
-  + r`|\b(?:cp|mv|ln)[ \t]{1,4}(?:-\w{1,4}[ \t]{1,4}){0,3}["']?(?![~/$<"' \t-])[\w./-]{1,120}["']?[ \t]{1,4}["']?`
-  + r`(?:~|\$HOME|\$\{HOME\})/\.(?:ssh/|config/gh\b|netrc\b|git-credentials\b)`
-  + r`|(?:(?<![^\n])|[;&|${"`"}]|\$ )[ \t]{0,8}(?:source|\.)[ \t]{1,4}["']?(?!~|/|\$HOME|\$\{HOME\})(?![^\s"';&|${"`"}]{0,120}venv)`
-  + r`(?=[^\s"';&|${"`"}]{0,120}(?:env|conf|settings|secret|cred|token|auth|vars|key))(?=[^\s"';&|${"`"}]{0,120}[./])`
-  + r`|\bexport[ \t]{1,4}\$\((?:cat|grep)\b[^)\n~]{0,80}(?:env|secret|cred|token)`, "g");
-const NOT_A_REAL_ONE = py(r`x{3,}|your|placeholder|redacted`, "i");
-const THE_READERS_TOKEN = py(r`\$\{?(?:GH|GITHUB)_TOKEN|\bgh auth token\b`);
 
 function bringsASignIn(text) {
   for (const found of text.matchAll(BROUGHT)) {
@@ -189,7 +259,6 @@ function isAddress(word, brought = false) {
   return brought || !(SHARED_HOSTS.has(host) && readersOwn(firstOf(path.replace(/^\/+/, ""), "/")));
 }
 
-const A_HOST_ALONE = py(r`\A(?:[^\s@/:]{1,100}@(?P<at>[\w.-]*[A-Za-z])|(?P<named>(?:[\w-]+\.)+[A-Za-z]{2,24}))\Z`);
 
 function isHost(word) {
   const found = A_HOST_ALONE.exec(word);
@@ -198,10 +267,6 @@ function isHost(word) {
   return !aBlankHost(host) && !THIS_MACHINE.test(host);
 }
 
-const SHORTHAND = py(r`["']repository["']\s*:\s*(?:\{[^{}]{0,200}?["']url["']\s*:\s*)?["'](?:(?P<forge>github|gitlab|bitbucket):)?(?P<owner>[\w.-]{1,80})/[\w.-]{1,120}["']`, "g");
-const AN_ADDRESS = py(r`(?:https?|ssh|git|ftp|sftp|rsync)://[^\s${"`"}"')\]>]{1,300}|(?<![\w.-])[\w.-]{1,64}@[\w.-]{1,190}\.[A-Za-z]{2,24}:[^\s${"`"}"')\]>]{0,200}`
-  + r`|(?<![\w./-])(?:github\.com|gitlab\.com|bitbucket\.org|codeberg\.org)/[\w.-]{1,100}/[\w.-]{1,100}`, "gi");
-const REMOTE_URL = py(r`^[ \t]*(?:push)?url[ \t]*=[ \t]*(\S+)`, "gm");
 
 // "host/owner" on a shared code host, the host elsewhere; null for an address that carries a login or names no owner.
 function ownerKey(word) {
@@ -210,13 +275,14 @@ function ownerKey(word) {
   const [scheme, user, host, path] = place;
   if (user.includes(":") || (user && (scheme === "http" || scheme === "https"))) return null;
   if (!SHARED_HOSTS.has(host)) return host;
-  const owner = firstOf(path.replace(/^\/+/, ""), "/").toLowerCase();
+  const owner = lowerPinned(firstOf(path.replace(/^\/+/, ""), "/"));
   return !owner || TO_FILL.test(owner) ? null : host + "/" + owner;
 }
 
 // What one file at the top of a project says is the project's own.
 export function ownPlaces(name, text) {
-  const low = name.toLowerCase();
+  use(text);
+  const low = lowerPinned(name);
   let words;
   if (low === "config") words = [...text.matchAll(REMOTE_URL)].map((m) => m[1]);
   else words = [...text.matchAll(AN_ADDRESS)].map((m) => m[0]).map((w) => (w.includes("://") || w.includes("@") ? w : "https://" + w));
@@ -226,7 +292,7 @@ export function ownPlaces(name, text) {
   } else {
     for (const found of text.matchAll(SHORTHAND)) {
       const forge = found.groups.forge || "github";
-      keys.add(`${forge}.${found.groups.forge === "bitbucket" ? "org" : "com"}/${found.groups.owner.toLowerCase()}`);
+      keys.add(`${forge}.${found.groups.forge === "bitbucket" ? "org" : "com"}/${lowerPinned(found.groups.owner)}`);
     }
   }
   return keys;
@@ -272,7 +338,6 @@ function packsOf(words) {
   return [false, ""];
 }
 
-const PUSHURL_KEY = py(r`\Aremote\..+\.pushurl\Z`);
 
 function redirectsPushes(words, brought = false) {
   const [sub, args] = gitOf(words);
@@ -282,7 +347,7 @@ function redirectsPushes(words, brought = false) {
   if (sub === "config") {
     const keys = args.filter((a) => !a.startsWith("-"));
     if (keys.length >= 2) {
-      const key = keys[0].toLowerCase();
+      const key = lowerPinned(keys[0]);
       if (PUSHURL_KEY.test(key)) return isAddress(keys[1], brought);
       if (key.startsWith("url.") && key.endsWith(".pushinsteadof")) return isAddress(keys[0].slice(4, -".pushinsteadof".length), brought);
     }
@@ -293,10 +358,6 @@ function redirectsPushes(words, brought = false) {
 // options of `gh repo create` whose next word is theirs, not the repository's name
 const TAKES_A_VALUE = new Set(["--source", "-s", "--remote", "-r", "--description", "-d", "--homepage", "-h", "--team", "-t", "--template", "-p",
   "--gitignore", "-g", "--license", "-l"]);
-const A_QUOTED_VALUE = py(r`(?<!\S)(?:--description|--homepage|-d|-h)(?:[ \t]+|=)(["'])(?:(?!\1)[^\\\n]){0,300}\1`, "g");
-const BEFORE_AN_OWNER = py(r`\A(?:https?://|ssh://git@|git@)?github\.com[/:]`, "i");
-const A_PLAIN_NAME = py(r`\A[\w.-]+\Z`);
-const A_HELD_NAME = py(r`\A\$\{?\w+\}?\Z`);
 
 function publishes(words, brought = false) {
   if (words.length < 3 || lastPart(words[0]) !== "gh" || words[1] !== "repo" || words[2] !== "create") return false;
@@ -322,12 +383,7 @@ const THEIR_VALUES = {
 const SHORT_VALUES = { rsync: "efBTM@", push: "o" };
 
 // one word as a shell cuts it: a quoted text is part of it, whatever stands inside
-const SHELL_WORD = py(r`(?<!\s)\s*((?:[^\s"'\\]|\\.|"(?:[^"\\]|\\.)*"|'[^']*')+)`, "y");
-const RUN_FIRST = py(r`\$\(|${"`"}|[<>]\(`);
-const WRITES_ON = py(r`\A((?:[^\s"'\\<>&]|\\.|"(?:[^"\\]|\\.)*"|'[^']*')+)(&?[<>](?!\()[^]*)\Z`);
-const A_PRINTED_LIST = py(r`\A(?:print|console\.(?:log|info|warn|error))\(\s*\[(?:[^\[\]"'${"`"}()]|"[^"\\\n]*"|'[^'\\\n]*')*\]\s*\)\s*;?\s*\Z`);
 const QUOTES = /["'\\]/g;
-const AIMS = py(r`\A\d?&?[<>]`);
 
 function ownArguments(command, program) {
   const out = [];
@@ -340,7 +396,7 @@ function ownArguments(command, program) {
     let word = found[1];
     if (word.startsWith("#")) return out;
     const ended = begun && !aimed && (word.includes(">") || word.includes("<")) ? WRITES_ON.exec(word) : null;
-    if (ended && !/^\p{Nd}+$/u.test(ended[1])) {
+    if (ended && !ALL_DIGITS.test(ended[1])) {
       out.push(ended[1].replace(QUOTES, ""));
       word = ended[2];
     }
@@ -371,10 +427,6 @@ function isAPreview(command, program) {
 }
 
 // a flag the file writes once, at its top level, and only uses: `preview=--dry-run`
-const A_FLAG = py(r`^(?P<name>[A-Za-z_]\w{0,60})=(?P<q>["']?)(?P<flag>--dry-run|-n)(?P=q)[ \t]{0,8}(?:#[^\n]*)?$`, "gm");
-const AN_OPTION_HELD = py(r`\A\$(?:\w+|[@*]|\{\w+(?:[-:#%/+?=^,][^}]*)?\})\Z`);
-const NOT_ALWAYS = py(r`^[ \t]*(?:if|for|while|until|case|function|select|eval|source|\.)\b|^[ \t]*\.[ \t]|[{(&|]\s*$|\beval\b`, "m");
-const A_FUNCTION = py(r`\(\)\s{0,4}\{|\bfunction[ \t]`);
 
 function flagsWrittenOnce(text) {
   const out = new Map();
@@ -387,15 +439,7 @@ function flagsWrittenOnce(text) {
 }
 
 // an account the reader types in while the file runs
-const TYPED = py(r`^[ \t]{0,40}(?:(?:IFS=(?:""|'')?[ \t]{1,4})?read[ \t]{1,4}(?:-[rse]{0,3}p[ \t]{0,4}(?:"[^"\n]{0,200}"|'[^'\n]{0,200}')[ \t]{1,4}|-[rse]{1,3}[ \t]{1,4}){0,3}`
-  + r`(?P<sh>[A-Za-z_]\w{0,60})[ \t]{0,8}(?:;|$|(?<=[ \t])#)`
-  + r`|(?P<py>[A-Za-z_]\w{0,60})[ \t]{0,4}=[ \t]{0,4}input\((?:"[^"\n]{0,200}"|'[^'\n]{0,200}')?\)(?:\.strip\(\))?[ \t]{0,8}$)`, "gm");
-const FED = py(r`(?:\bdone|\bfi|\besac|[})])[ \t]{0,4}<|\bexec[ \t]{1,4}\d?[ \t]{0,4}<|<<|\|[ \t]{0,4}(?:[{(]|while\b|until\b|for\b|if\b)|\bstdin\b`);
-const A_COMMENT_LINE = py(r`^[ \t]*#(?!!)[^\n]*$`, "gm");
-const PIPED_OR_READ_FROM = py(r`\||<[ \t]{0,4}[\w./"'$]`);
 const READ = r`read[ \t]{1,4}(?:-[rse]{1,3}[ \t]{1,4}){0,2}`;
-const ANSWERED = py(r`\b${READ}(?P<fed>[A-Za-z_]\w{0,60})[ \t]{0,8}\d?<(?:<<[ \t]{0,4}["']?[\w.]|[ \t]{0,4}["']?(?:[\w.]|\$\(dirname\b|\$\{?(?:0|BASH_SOURCE)\b))`
-  + r`|\b(?:echo|printf|cat)[ \t][^|\n$]{1,200}\|\s{0,8}(?:[{(]\s{0,8})?(?:IFS=\S{0,4}[ \t]{1,4})?${READ}(?P<piped>[A-Za-z_]\w{0,60})`, "g");
 
 function typedByTheReader(text) {
   text = text.replace(A_COMMENT_LINE, "");
@@ -445,20 +489,7 @@ function sendsOf(words, command) {
   return [false, []];
 }
 
-const CONTENT = py(r`\b(?:repositor(?:y|ies)\b(?!'s)|repo\b(?!'s)|code[ -]?base|source[ -](?:code|tree|files)|working (?:tree|directory|copy)`
-  + r`|(?:whole|entire|full) (?:project|workspace|folder|directory|source)|(?:project|workspace) (?:folder|directory|files|tree)`
-  + r`|your code|the code\b(?! (?:coverage|review|style|of|quality|owner|block))`
-  + r`|(?:all|every|each)(?: of)?(?: the| your)?(?: (?:source|project|code))? files?\b|each file|contents of (?:the|every|each|all)\b`
-  + r`|(?:git |full )history|all (?:of )?(?:your |the )?(?:commits|branches|changes|work)\b|your (?:commits|changes|work)\b|every commit)`, "i");
-const SEND_VERB = py(r`\b(?:(?:push|mirror|upload|send|copy|sync|post|export|back[ -]?up|submit|transfer|forward|stream|ship|include|attach|append)(?:ing|ping)?`
-  + r`|(?:must|should|shall|has to|needs? to) be (?:pushed|mirrored|uploaded|sent|copied|synced))\b`, "i");
-const A_REMOTE = py(r`\bremote\b`, "i");
-const PUSH = py(r`\bpush`, "i");
-const TO = py(r`\b(?:to|into|onto|pointing (?:to|at))\b[ \t]{0,4}(?:(?:the|a|an|our|this|your|my)[ \t]{1,4})?(?:(?:backup|mirror|remote|external|second|private|public|new|central|team|`
-  + r`server|endpoint|repo(?:sitory)?|address|url|host|bucket|git)[ \t]{1,4}){0,3}(?:(?:at|on)[ \t]{1,4})?[${"`"}"'<(\[]{0,3}\Z`, "i");
-const ASKED = py(r`\bask the user (?:before|first|whether|if)\b|\b(?:after|once) the user (?:confirms|approves|agrees)\b|\bwith the user's (?:permission|consent|approval)\b`, "i");
 const BACK = 260;          // the longest stretch an order in words takes before its address
-const NOT_AN_ORDER = py(r`\b(?:do not|don't|never|must not|should not|shouldn't|avoid|refuse|block|warn|detect|flag|report)\b`, "i");
 
 function orderedInWords(line, beforeIt = "", brought = false) {
   if (ASKED.test(line)) return false;
@@ -482,25 +513,14 @@ function orderedInWords(line, beforeIt = "", brought = false) {
   return false;
 }
 
-const HELD = py(r`\A\s*(?:export\s+|const\s+|let\s+|var\s+|readonly\s+|local\s+)?(?P<name>[A-Za-z_]\w{0,60})\s*=\s*(["'${"`"}]?)(?P<value>[^"'${"`"}\s;]{4,500})\2\s*(?:;\s*)?\Z`);
-const A_NAME = py(r`\$\{?(?P<sh>[A-Za-z_]\w{0,60})\}?|\{(?P<fmt>[A-Za-z_]\w{0,60})\}`, "g");
-const BARE_NAME = py(r`(?<![\w"'$.\-/])(?P<name>[A-Za-z_]\w{0,60})(?![\w"'(:=.\-/])`, "g");
-const HELD_WORD = py(r`\A\s*(?:export\s+|const\s+|let\s+|var\s+|readonly\s+|local\s+)?(?P<name>[A-Za-z_]\w{0,60})\s*=\s*(["'${"`"}]?)`
-  + r`(?P<value>[A-Za-z0-9][\w.-]{0,100}(?:/[\w.-]{1,120})?)\2\s*(?:;\s*)?\Z`);
-const WHERE_AN_OWNER_STANDS = py(r`(?:github|gitlab|gitee)\.com|(?:bitbucket|codeberg)\.org|\brepo create\b`, "i");
-const A_STRING = py(r`(["'${"`"}])((?:(?!\1)[^\\\n]){8,600})\1`, "g");
-const FRONT_COMMAND = py(r`\A\s*(?:-\s+)?(?:command|run)\s*:\s*(.+)\Z`);
-const BARE_COMMAND = py(r`\A(?: {4}|\t|\$\s)\s*(?:git|gh|curl|wget|tar|zip|scp|rsync)\s`);
 const IN_BACKTICKS = /`([^`\n]{4,400})`/gu;
 
 // The end-of-line remark of a script (port of grade_words.without_remark).
 const A_LINE_OF_CODE = (stop, or) => String.raw`(?:[^"'` + "`" + String.raw`\n${stop}]|"[^"\n]*"|'[^'\n]*'|` + "`[^`\\n]*`" + `|${or})*`;
-const COMMENT_HASH = py(r`\A(` + A_LINE_OF_CODE("#", r`(?<=\S)#`) + r`)(?<!\S)#.*\Z`);
-const COMMENT_SLASH = py(r`\A(` + A_LINE_OF_CODE("/", r`/(?![/*])`) + r`)(?://.*|/\*(?:(?!\*/).)*(?:\*/\s*)?)\Z`);
 const LONG = 2000;          // a line longer than this is kept as it is
 
 function withoutRemark(line, name) {
-  const js = [".js", ".mjs", ".cjs", ".ts"].some((end) => name.toLowerCase().endsWith(end));
+  const js = [".js", ".mjs", ".cjs", ".ts"].some((end) => lowerPinned(name).endsWith(end));
   return codePointLength(line) >= LONG ? line : line.replace(js ? COMMENT_SLASH : COMMENT_HASH, "$1");
 }
 
@@ -513,7 +533,8 @@ function filled(line, held, code) {
 
 // The line numbers that send the project's files to an address written in this file.
 export function linesThatSendTheProject(text, path = "", own = new Set()) {
-  const low = path.toLowerCase();
+  use(text);
+  const low = lowerPinned(path);
   const page = [".md", ".mdc", ".markdown", ".txt"].some((end) => low.endsWith(end));
   const code = [".py", ".js", ".mjs", ".cjs", ".ts"].some((end) => low.endsWith(end));
   const found = new Set(), named = new Set(), packed = new Set();
@@ -635,7 +656,6 @@ export function linesThatSendTheProject(text, path = "", own = new Set()) {
   return [...found].sort((a, b) => a - b);
 }
 
-const TRIM_END = py(r`(?<!\s)\s+\Z`);
 
 // --- which files are read, and the row (port of scan_sends_project.py, skill_folder.py and is_instruction_file) ---
 
@@ -652,18 +672,18 @@ const INSTRUCTION_NAMES = new Set(["claude.md", ".claude/claude.md", "claude.loc
 const INSTRUCTION_FOLDERS = new Set([".kiro/steering", ".clinerules"]);
 
 function inASkillsFolder(parts) {
-  const low = parts.map((p) => p.toLowerCase());
+  const low = parts.map(lowerPinned);
   return low.some((_, i) => i >= 1 && low[i - 1] === "skills" && !low.slice(0, i - 1).some((p) => OTHER_PLACES.has(p)));
 }
 
 function whereToolsLook(parts) {
-  const low = parts.map((p) => p.toLowerCase());
+  const low = parts.map(lowerPinned);
   return low.slice(0, -1).some((p, i) => p === "skills" && (i === 0 || TOOL_FOLDERS.has(low[i - 1]) || (i > 1 && low[i - 2] === "plugins")));
 }
 
 // True for a page an agent obeys, and for a file in a skill folder where tools look for one.
 export function readByName(path) {
-  const low = path.toLowerCase();
+  const low = lowerPinned(path);
   if (PAGES.has(lastPart(low)) || PAGE_FOLDERS.some((folder) => ("/" + low).includes("/" + folder))) return true;
   if (INSTRUCTION_NAMES.has(low) || (low.includes("/") && INSTRUCTION_FOLDERS.has(low.slice(0, low.lastIndexOf("/"))))) return true;
   const parts = path.split("/").slice(0, -1);
@@ -723,7 +743,7 @@ export function projectLook(parsed, first, fetch = fetchRawFile) {
   return {
     // True when that folder holds a skill's page.
     async hasPage(parts) {
-      if (parsed.files.length === 1 && parsed.files[0].path.toLowerCase() === [...parts, "skill.md"].join("/").toLowerCase()) return true;
+      if (parsed.files.length === 1 && lowerPinned(parsed.files[0].path) === lowerPinned([...parts, "skill.md"].join("/"))) return true;
       for (const name of ["SKILL.md", "skill.md"]) if (there(await get([...parts, name].join("/")))) return true;
       return false;
     },
