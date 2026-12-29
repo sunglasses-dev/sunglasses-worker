@@ -109,7 +109,8 @@ for (const place of Object.keys(CUT_PLACES)) {
     test(`${place}: a decoded page ${over === -1 ? "one over" : over === 0 ? "exactly at" : "one under"} the limit reads as ${complete ? "complete" : "not complete"}`, () => {
       const page = pageForDecodedLength(place, LIMIT - over);
       const result = scan(page, "web_content");
-      assert.equal(result.decision, "quarantine");
+      // from 0.6.41 an order inside a page comment is read as one (GLS-HI-001), so that place stops
+      assert.equal(result.decision, place === "comment" ? "block" : "quarantine");
       assert.equal(result.extraction_complete, complete);
       assert.equal(result.extraction_warnings.includes(CUT_NOTE), !complete);
       assert.equal(result.findings.filter((f) => f.id === RULE).length, 1);
