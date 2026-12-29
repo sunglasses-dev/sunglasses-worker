@@ -313,7 +313,9 @@ def convert(py_regex: str, guard: bool = False):
     src = re.sub(r"\(\?\#[^)]*\)", "", src)
 
     # 6. Conditional references (?(id)yes|no) — no JS equivalent.
-    if re.search(r"\(\?\(", src):
+    # An escaped bracket before a group, `\(?(?:...`, holds the same three characters and is not one: escape pairs
+    # are blanked first, with a filler so that what stood around them does not join up.
+    if re.search(r"\(\?\(", re.sub(r"\\.", "_", src, flags=re.S)):
         raise ValueError("conditional group (?(...)...) not supported in JS")
 
     # 7. `.` semantics. Python's dot excludes ONLY \n; JS's also excludes \r,
