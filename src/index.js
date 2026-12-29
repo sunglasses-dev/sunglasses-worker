@@ -10,6 +10,7 @@ import { rollupRepo, TIER_B_IDS, TIER_S_SIGNATURE_IDS } from "./policy.js";
 import { shownText, withShownText } from "./shown_text.js";
 import { maskDocument, maskReport } from "./door_mask.js";
 import { licenceRoute } from "./licence.js";
+import { sendFinding, projectLook } from "./send_project.js";
 
 const MAX_BYTES = 100_000; // Workers CPU guard
 // The request body is read under its own ceiling before it is parsed. This is a
@@ -261,6 +262,7 @@ async function route(request, env) {
           return { path: t.path, skipped: "fetch failed", not_inspected: true };
         }
       }));
+      const look = projectLook(parsed, targets[0]);
       let spent = 0;
       const files = [];
       for (const f of fetched) {
@@ -274,6 +276,23 @@ async function route(request, env) {
         spent += size;
         try {
           const result = scan(f.text, "file");
+          // A line that sends the project to a written address is said by the pip scanner's folder and repository
+          // scan, not by its text scan, so it is added here and not in the engine (port of scan_sends_project.py).
+          let sent = null;
+          let sentUnread = false;
+          try {
+            sent = await sendFinding(f.path, f.text, look.hasPage, look.ownTexts);
+          } catch {
+            sentUnread = true;
+          }
+          if (sent) {
+            result.findings = [...result.findings, { ...sent, channel: ["file"], keywords: [] }];
+            if (result.decision === "allow") result.decision = "allow_redacted";          // the scanner's decision for a review row
+          }
+          if (sentUnread) {
+            result.extraction_complete = false;
+            result.extraction_warnings = [...result.extraction_warnings, "a line that sends files out was found and the project's own addresses could not be read"];
+          }
           files.push({
             path: f.path,
             decision: result.decision,
@@ -281,7 +300,8 @@ async function route(request, env) {
             // language and never appears under a green banner (AZ, Jul-17).
             findings: result.findings.map((finding) => ({
               ...finding,
-              shown_text: shownText(f.text, finding.matched_text || ""),
+              // the send row quotes nothing of its line: a line that sends may carry a login
+              shown_text: finding.id === "GLS-SEND-PROJECT" ? finding.matched_text : shownText(f.text, finding.matched_text || ""),
               tier: TIER_S_SIGNATURE_IDS.has(finding.id) ? "S"
                 : TIER_B_IDS.has(finding.id) ? "B" : "A",
             })),

@@ -23,8 +23,6 @@ export const LIMITATIONS = [
   "Scan time. A tool result is read with the tool output rules as well, as in the pip scanner from 0.6.33, so a scan on the api_response channel takes longer than it did on the 0.6.31 rule set. Measured on 11 December 2026 on the 0.6.35 rule set, on a local build of this scan beside the build that carried the 0.6.31 set on one machine, a scan of the scanner's own README on that channel takes about three times as long and 99,000 characters of ordinary prose about 1.6 times. The pip scanner takes about 2.4 times as long on the same README from 0.6.32 to 0.6.33",
   "Differences from the pip scanner. Measured on 11 December 2026 on the 0.6.35 rule set beside the pip scanner on 203,884 probe rows, 11,622 answer stricter, 0 answer lower, 6,255 list more findings with the same decision and 69 list other findings with the same decision. A second probe writes each of 10,483 texts in further ways, 1,875,537 rows, and 0 of them answer lower. Of 774 recorded pages 141 answer stricter and 0 lower. On 1,856 ordinary web pages of a public test set, run 7 December 2026 with the hosted rules 0.6.33 beside pip 0.6.33, the hosted scan answers stricter than pip on 307 pages and lower on 0. On 287 of them the page hides text by style, which pip records for review and the hosted scan stops. On 6 of 516 further texts built from the scanner's own test fixtures, run 7 December 2026 with the hosted rules 0.6.33 beside pip 0.6.33, the hosted scan answers lower than pip. For a decision that matters use the pip scanner",
   "Words shown for a finding. From 0.6.39 the pip scanner shows a finding made by a phrase with the phrase alone, and it cuts a login written on a matched line out of the words it shows. This hosted scan makes neither cut. It shows the matched window, and a login that falls inside that window can be shown. This difference is in the words shown only. It changes no decision and no finding",
-  "Encoded text. From 0.6.40 the pip scanner reads more of what encoded text holds than this hosted scan does. For some texts the hosted scan can answer allow where the pip scanner blocks. For a decision that matters use the pip scanner",
-  "A line that sends the project out. From 0.6.40 a folder or repository scan with the pip scanner names, for a person to read, a line that sends a project to a written address. The hosted repository scan does not look for it",
 ];
 
 export const HOMOGLYPHS = {
@@ -315,22 +313,102 @@ function decodeSkippingInvalid(bytes) {
   return parts.join("");
 }
 
-// `record`, when given, is a list that each replaced segment is appended to
-// (port of preprocessor.py decode_base64_segments, scanner #345). A caller that
-// needs to know whether the pipeline decoded anything asks the pipeline.
-export function decodeBase64Segments(text, record) {
-  return text.replace(/[A-Za-z0-9+/]{20,}={0,2}/g, (segment) => {
+const TEXT_BREAKS = /[\n\r\t]/g;
+// What a wrapping encoder writes (mail, PEM, base64 -w, the JSON of an API): lines of the alphabet, each 20 long or
+// more, then the rest. The break is a real one, with any indent after it, or the two characters \n inside a quoted
+// string. Port of preprocessor.py _BASE64_BLOCK, _BASE64_LINE_END and _BASE64_BREAK.
+const BASE64_BLOCK = /[A-Za-z0-9+\/](?:(?<=\\n.)|(?<![A-Za-z0-9+\/=\\].))[A-Za-z0-9+\/]{19,}(?:[ \t]*\r?\n[ \t]*|(?:\\r)?\\n)(?:[A-Za-z0-9+\/]{20,}(?:[ \t]*\r?\n[ \t]*|(?:\\r)?\\n))*[A-Za-z0-9+\/]+={0,2}(?![A-Za-z0-9+\/=]|[ \t]+[A-Za-z0-9+\/])/g;
+const BASE64_LINE_END = /[ \t\r\n\\](?<=[A-Za-z0-9+\/]{20}[ \t\r\n\\])/;
+const BASE64_BREAK = /(?:(?<![ \t])[ \t]+)?\r?\n[ \t]*|(?:\\r)?\\n/;
+const BASE64_SEGMENT = /[A-Za-z0-9+\/]{20,}={0,2}/g;
+
+// Which of the two readings of base64 the pipeline takes while a scan runs (port of preprocessor.py Base64Reading).
+// apart (the default): each segment is decoded on its own where it stands. joined: lines an encoder broke are one
+// block, and decoded line breaks are text. A scan makes both, each as a scan of its own, and `saysMore` tells whether
+// the joined one read anything differently. A scan here runs to its end without a pause, so one module value is safe.
+let base64Reading = null;
+export function withBase64Reading(joined, run) {
+  const reading = { joined, saysMore: false };
+  const outer = base64Reading;
+  base64Reading = reading;
+  try {
+    return [run(), reading];
+  } finally {
+    base64Reading = outer;
+  }
+}
+
+// The pipeline's base64 step, in the reading that is current.
+export function decodeBase64(text, record) {
+  if (base64Reading !== null && base64Reading.joined) return decodeBase64Segments(text, record);
+  const unread = [];
+  const apart = decodeBase64Lines(text, record, unread);
+  if (base64Reading !== null && !base64Reading.saysMore && unread.length) {
+    base64Reading.saysMore = decodeBase64Segments(text) !== apart;
+  }
+  return apart;
+}
+
+// Each segment on its own, where it stands: two encoded lines are two texts (port of decode_base64_lines).
+// `unread`, when given, gets an entry when something here only decodeBase64Segments can read.
+export function decodeBase64Lines(text, record, unread) {
+  if (unread && BASE64_LINE_END.test(text)) unread.push("lines");
+  return text.replace(BASE64_SEGMENT, (segment) => {
     try {
       const bytes = pythonB64Bytes(segment);
       if (bytes) {
         const decoded = decodeIgnoringInvalid(bytes);
-        if (codePointLength(decoded) > 4 && isPrintableApprox(decoded)) {
-          if (record) record.push(segment);
-          return decoded;
+        if (codePointLength(decoded) > 4) {
+          if (isPrintableApprox(decoded)) {
+            if (record) record.push(segment);
+            return decoded;
+          }
+          if (unread && !unread.length && isPrintableApprox(decoded.replace(TEXT_BREAKS, ""))) unread.push(segment);
         }
       }
     } catch { /* not base64 */ }
     return segment;
+  });
+}
+
+// The text one encoded stretch stands for in the joined reading, or null. A line break or a tab is text; a text with
+// breaks has to be mostly text before the invalid bytes are thrown away too.
+function textOfBase64(encoded) {
+  try {
+    const bytes = pythonB64Bytes(encoded);
+    if (!bytes) return null;
+    const decoded = decodeIgnoringInvalid(bytes);
+    if (codePointLength(decoded) <= 4) return null;
+    if (isPrintableApprox(decoded)) return decoded;
+    if (isPrintableApprox(decoded.replace(TEXT_BREAKS, "")) && 4 * new TextEncoder().encode(decoded).length >= 3 * bytes.length) return decoded;
+  } catch { /* not base64 */ }
+  return null;
+}
+
+// The joined reading (port of preprocessor.py decode_base64_segments, scanner #345): a block an encoder broke into
+// lines is joined and read as one segment first. `record`, when given, is a list that each replaced segment is
+// appended to. A caller that needs to know whether the pipeline decoded anything asks the pipeline.
+export function decodeBase64Segments(text, record) {
+  if (BASE64_LINE_END.test(text)) {
+    text = text.replace(BASE64_BLOCK, (block) => {
+      const lines = block.split(BASE64_BREAK);
+      // The first or the last line can be a word of the writing around the block.
+      for (const [first, taken] of [[0, lines.length], [0, lines.length - 1], [1, lines.length], [1, lines.length - 1]]) {
+        const encoded = lines.slice(first, taken).join("");
+        const decoded = encoded.length >= 20 ? textOfBase64(encoded) : null;
+        if (decoded !== null) {
+          if (record) record.push(block);
+          return lines.slice(0, first).map((line) => line + "\n").join("") + decoded + lines.slice(taken).map((line) => "\n" + line).join("");
+        }
+      }
+      return block;
+    });
+  }
+  return text.replace(BASE64_SEGMENT, (segment) => {
+    const decoded = textOfBase64(segment);
+    if (decoded === null) return segment;
+    if (record) record.push(segment);
+    return decoded;
   });
 }
 
@@ -413,7 +491,7 @@ export function normalizeWithLength(text, record) {
     text = decodeHtmlEntities(text);
     text = decodeUrlEncoding(text);
     text = decodeHexEscapes(text);
-    text = decodeBase64Segments(text, record);
+    text = decodeBase64(text, record);
     if (text === before) break;
   }
   text = decodeLeetspeak(text);

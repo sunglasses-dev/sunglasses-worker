@@ -8,7 +8,7 @@ import { FLOOR_ALWAYS, MARK_RULE_IDS, PATTERNS } from "./patterns.js";
 import { cutPage, packParts } from "./page_parts.js";
 import { utf7View } from "./utf7.js";
 import {
-  CONTROL_CHARS, codePointLength, decodeHexEscapes, decodeHtmlEntities, decodeShadowAscii, decodeUrlEncoding, normalizeUnicode, normalizeWithLength, replaceHomoglyphs, replaceLookalikes,
+  CONTROL_CHARS, codePointLength, decodeHexEscapes, decodeHtmlEntities, decodeShadowAscii, decodeUrlEncoding, normalizeUnicode, normalizeWithLength, replaceHomoglyphs, replaceLookalikes, withBase64Reading,
   decodeLetterReferences, keywordViewBetweenWords, spaceIgnorableBetweenWords, stripIgnorable, stripInvisible,
   VIEW_SEP, withPythonDigits,
 } from "./preprocessor.js";
@@ -1177,7 +1177,56 @@ function held(pattern, matchedText, cover) {
 
 // Whether the scan that ran last cut a view of its text at the scan limit; read by scanWithView right after the scan of a view.
 let lastScanCut = false;
+// The scan with each base64 segment read on its own, and, where joining encoded lines or reading a decoded line break
+// says anything else, a second whole scan of the same text in that reading. The second only adds, and it is a scan of
+// its own: a rule can read the text as a whole, so the two readings are never one text. Port of engine.py
+// _scan_in_context and _with_joined_base64.
 function scanText(text, channel, only = null) {
+  const [first, apart] = withBase64Reading(false, () => scanOneReading(text, channel, only));
+  return apart.saysMore ? withJoinedBase64(first, text, channel, only) : first;
+}
+
+// `first` with the findings of the joined base64 reading merged in. Never lowers it: every finding stays, one is added
+// when its rule is not there, and one both readings hold keeps the worse severity. An added one carries view "base64".
+function withJoinedBase64(first, text, channel, only) {
+  // The page's two lists were built from the first reading, and the cut flag is the first scan's.
+  const heldRules = NEG_LOCAL.pageRules;
+  const heldKeywords = NEG_LOCAL.pageKeywords;
+  const heldCut = lastScanCut;
+  NEG_LOCAL.pageRules = null;
+  NEG_LOCAL.pageKeywords = null;
+  let extra;
+  try {
+    [extra] = withBase64Reading(true, () => scanOneReading(text, channel, only));
+  } catch {
+    return {
+      ...first,
+      extraction_complete: false,
+      extraction_warnings: [...first.extraction_warnings, "encoded lines were found and their joined text could not be scanned"],
+    };
+  } finally {
+    NEG_LOCAL.pageRules = heldRules;
+    NEG_LOCAL.pageKeywords = heldKeywords;
+    lastScanCut = heldCut;
+  }
+  const findings = [...first.findings];
+  const at = new Map(findings.map((f, i) => [f.id, i]));
+  for (const finding of extra.findings) {
+    const i = at.get(finding.id);
+    if (i === undefined) findings.push({ ...finding, view: "base64" });
+    else if ((SEVERITY_ORDER[finding.severity] ?? 0) > (SEVERITY_ORDER[findings[i].severity] ?? 0)) findings[i] = { ...finding, view: "base64" };
+  }
+  const worse = (DECISION_RANK[extra.decision] ?? 3) > (DECISION_RANK[first.decision] ?? 3);
+  return {
+    ...first,
+    decision: worse ? extra.decision : first.decision,
+    findings,
+    extraction_complete: first.extraction_complete && extra.extraction_complete,
+    extraction_warnings: [...first.extraction_warnings, ...extra.extraction_warnings.filter((w) => !first.extraction_warnings.includes(w))],
+  };
+}
+
+function scanOneReading(text, channel, only = null) {
   // Unknown channels fail CLOSED (throw) instead of silently scanning against
   // nothing and returning a clean allow — mirrors engine.py's ValueError. The
   // caller (index.js) turns this into a 400; it must never become an "allow".
