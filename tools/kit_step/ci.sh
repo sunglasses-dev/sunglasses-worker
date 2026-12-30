@@ -25,5 +25,6 @@ for try in 1 2 3; do
   sleep 60
 done
 cp "$W"/receipts/* kit-out/ 2>/dev/null || true
+cp /tmp/time_row_*.log kit-out/ 2>/dev/null || true     # the local server's own log: a request that fails is explained only there
 echo "kit step exit $rc (0 pass, 1 red, 2 could not run, 3 the machine was never quiet)"
 exit "$rc"
