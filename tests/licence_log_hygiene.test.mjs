@@ -198,7 +198,9 @@ test("no source file of the worker calls a console method, writes to stdout, or 
   assert.ok(files.includes("licence.js") && files.includes("index.js") && files.includes("github.js"));
   for (const name of files) {
     const source = code(new URL(name, dir));
-    assert.ok(!/\bconsole\s*[.\[]/.test(source), `${name} calls console`);
+    // one line only may log: the kind of an error and its place in our code (tests/route_error_log.test.mjs proves what it can carry)
+    const rest = name === "route_error.js" ? source.replace("console.error(routeErrorLine(e));", "") : source;
+    assert.ok(!/\bconsole\s*[.\[]/.test(rest), `${name} calls console`);
     assert.ok(!/\bprocess\s*\.\s*(stdout|stderr)\b/.test(source), `${name} writes to a stream`);
     assert.ok(!/\b(waitUntil|passThroughOnException)\s*\(/.test(source) || name === "index.js", `${name} schedules work after the answer`);
   }

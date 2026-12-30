@@ -2,6 +2,7 @@
 // POST /scan {text, channel?} → verdict JSON. GET / → paste-and-scan page.
 // PRIVACY: payloads are scanned in-memory and discarded. Nothing is stored,
 // logged, or forwarded. No cookies, no analytics, no telemetry.
+import { logRouteError } from "./route_error.js";
 import { scan, STATS, VALID_CHANNELS } from "./engine.js";
 import { PATTERNS_VERSION, COMPILED_FROM } from "./patterns.js";
 import { LIMITATIONS } from "./preprocessor.js";
@@ -423,7 +424,8 @@ export default {
   async fetch(request, env) {
     try {
       return await route(request, env);
-    } catch {
+    } catch (e) {
+      logRouteError(e);
       return json({ error: "Internal error." }, 500);
     }
   },
