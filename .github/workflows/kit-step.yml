@@ -1,0 +1,33 @@
+# The check before a deploy (tools/kit_step/README.md): old build beside new, time and memory, on one runner.
+name: kit-step
+
+on:
+  push:
+    branches: ['kit/**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kit-step
+
+jobs:
+  step:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Install the pinned wrangler
+        run: npm ci
+      - name: Kit step (old beside new)
+        run: bash tools/kit_step/ci.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kit-receipt
+          path: kit-out/
