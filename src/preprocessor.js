@@ -103,7 +103,7 @@ export function decodeLeetspeak(text) {
 // `stripDelimiterPadding` splits on runs of whitespace, so a gap made of U+001C
 // separated two words in Python and joined them here, and the independent review's U+001C gap
 // fixtures lost GLS-PI-017-API on exactly that.
-const PY_WS = "[\u0009-\u000d\u001c-\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028-\u2029\u202f\u205f\u3000]";
+export const PY_WS = "[\u0009-\u000d\u001c-\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028-\u2029\u202f\u205f\u3000]";
 const PY_WS_RUN = new RegExp("(" + PY_WS + "{2,})");
 const PY_WS_ONLY = new RegExp("^" + PY_WS + "+$");
 

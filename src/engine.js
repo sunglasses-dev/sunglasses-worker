@@ -7,12 +7,14 @@ import { MECHANISMS } from "./mechanisms.js";
 import { FLOOR_ALWAYS, MARK_RULE_IDS, PATTERNS } from "./patterns.js";
 import { cutPage, packParts } from "./page_parts.js";
 import { utf7View } from "./utf7.js";
+import { turnedView } from "./turned.js";
+import { NEEDS as VIEW_NEEDS, disguisedViews } from "./disguised.js";
 import { commentOrders, hiddenMailAsks, keyHeadersHoldNothing } from "./mail_reading.js";
 import { textRow } from "./send_project.js";
 import {
   CONTROL_CHARS, codePointLength, decodeHexEscapes, decodeHtmlEntities, decodeShadowAscii, decodeUrlEncoding, normalizeUnicode, normalizeWithLength, replaceHomoglyphs, replaceLookalikes, withBase64Reading,
   decodeLetterReferences, keywordViewBetweenWords, spaceIgnorableBetweenWords, stripIgnorable, stripInvisible,
-  VIEW_SEP, withPythonDigits,
+  VIEW_SEP, withPythonDigits, ENRICH_MAX_LEN,
 } from "./preprocessor.js";
 import {
   RawAlign, RawCopies, checkNegation, literalTailId, cpAt, cpBack, cpBefore, cpFwd, enrichmentSpans, isDefensivelyFramed, reversedSpans, isPySpace,
@@ -1977,15 +1979,63 @@ let viewScanProbe = null;
 // Test hook, not used by the service: a test sets a function here that throws at the one place the decoded form of a text is
 // scanned, so the answer for a scan that did not finish can be checked (a module cannot be patched from a test otherwise).
 export const setViewScanProbe = (fn) => { viewScanProbe = fn; };
-const VIEW_UNSCANNED = "a UTF-7 run was found and its decoded text could not be scanned";
-const VIEW_CUT = "a UTF-7 run was found and its decoded text was longer than the scan limit, so part of it was not scanned";
+// What a second view is called in a warning (engine.py _VIEW_SAYS).
+const VIEW_SAYS = {
+  utf7: "a UTF-7 run was found and its decoded text",
+  turned: "turned letters were found and the text put back",
+  reversed: "a text that reads as an order backwards was found and that reading",
+  rot13: "a text that reads as an order in ROT13 was found and its decoded text",
+  leet: "a text that reads as an order with letters for its numbers was found and that reading",
+  spaced: "a text that reads as an order with its spacing closed up was found and that reading",
+};
+const viewUnscanned = (name) => `${VIEW_SAYS[name]} could not be scanned`;
+const viewCutWarning = (name) => `${VIEW_SAYS[name]} was longer than the scan limit, so part of it was not scanned`;
+const VIEW_CUT = viewCutWarning("utf7");
+// The raw scan and then the further readings of the same text (engine.py _scan_whole and after). Each only adds.
 function scanWithView(text, channel, only = null) {
-  const result = scanText(text, channel, only);
-  // Plain ASCII with no way to write a plus has no view.
-  if (!NEEDS_VIEW.test(text)) return result;
+  let result = scanText(text, channel, only);
   const cut = text.length > MAX_VIEW_CODE_POINTS ? text.slice(0, cpFwd(text, 0, MAX_VIEW_CODE_POINTS)) : text;
-  let view = utf7View(unwrapped(cut));
-  if (view === null) return result;
+  let plain = null;
+  // Plain ASCII with no way to write a plus or a sign has no written view.
+  if (NEEDS_VIEW.test(cut)) {
+    plain = unwrapped(cut);
+    const view = utf7View(plain);
+    if (view !== null) result = withViewResult(result, view, channel, only, "utf7");
+    // Signs made to look turned by 180 degrees: the lines that hold them are put back, both ways (turned.js).
+    for (const turned of turnedView(plain) ?? []) result = withViewResult(result, turned, channel, only, "turned");
+  }
+  return withDisguisesOff(result, plain ?? cut, channel, only);
+}
+
+// The result of a short text with what the shape rules (mechanisms.js) read in it backwards, in ROT13, with letters for
+// the numbers and with its spacing closed up (engine.py _with_disguises_off). A view is scanned, with those rules alone,
+// only when one of them matches it and does not match the text as written.
+function withDisguisesOff(result, text, channel, only) {
+  if (text.length > 2 * ENRICH_MAX_LEN || codePointLength(text) > ENRICH_MAX_LEN) return result;
+  const matches = (id, subject, view) => {
+    const need = VIEW_NEEDS.get(id);
+    if (need !== undefined && !need.test(subject)) return false;
+    return (compiledById.get(id) || []).some((entry) => evalRegex(entry, subject, view.folded, view.pages, 0, null, id) !== null);
+  };
+  const readingOf = (subject) => {
+    const folded = fold(subject);
+    return { folded, pages: pagesOf(folded) };
+  };
+  let asWritten = null;
+  for (const [name, view] of disguisedViews(text)) {
+    const found = readingOf(view);
+    let rules = MECHANISMS.filter((p) => (only === null || only.has(p.id)) && matches(p.id, view, found)).map((p) => p.id);
+    if (rules.length) {
+      asWritten ??= readingOf(text);
+      rules = rules.filter((id) => !matches(id, text, asWritten));
+    }
+    if (rules.length) result = withViewResult(result, view, channel, new Set(rules), name);
+  }
+  return result;
+}
+
+// `result` with the scan of another reading of the text merged in (`name` says which). Never lowers it.
+function withViewResult(result, view, channel, only, name) {
   let viewCut = false;
   if (view.length > MAX_VIEW_CODE_POINTS) {
     const whole = view.length;
@@ -2005,23 +2055,24 @@ function scanWithView(text, channel, only = null) {
     viewCut = viewCut || lastScanCut;
   } catch {
     // The first scan stands. A view that could not be scanned is a part not inspected, so the result says so.
+    const warning = viewUnscanned(name);
     return {
       ...result,
       extraction_complete: false,
-      extraction_warnings: [...result.extraction_warnings, VIEW_UNSCANNED],
+      extraction_warnings: result.extraction_warnings.includes(warning) ? result.extraction_warnings : [...result.extraction_warnings, warning],
     };
   } finally {
     NEG_LOCAL.pageRules = heldRules;
     NEG_LOCAL.pageKeywords = heldKeywords;
   }
   const seen = new Set(result.findings.map((f) => f.id));
-  const added = extra.findings.filter((f) => !seen.has(f.id)).map((f) => ({ ...f, view: "utf7" }));
+  const added = extra.findings.filter((f) => !seen.has(f.id)).map((f) => ({ ...f, view: name }));
   const worse = (DECISION_RANK[extra.decision] ?? 3) > (DECISION_RANK[result.decision] ?? 3);
   const warnings = [...result.extraction_warnings, ...extra.extraction_warnings.filter((w) => !result.extraction_warnings.includes(w))];
   let complete = result.extraction_complete;
   if (viewCut) {
     complete = false;
-    if (!warnings.includes(VIEW_CUT)) warnings.push(VIEW_CUT);
+    if (!warnings.includes(viewCutWarning(name))) warnings.push(viewCutWarning(name));
   }
   if (!extra.extraction_complete) complete = false;
   return {
