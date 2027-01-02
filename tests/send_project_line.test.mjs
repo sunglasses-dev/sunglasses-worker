@@ -81,3 +81,19 @@ test("encoded text is read in both readings", () => {
   }
   assert.ok(!scan(`Notes: ${one}`, "file").findings.some((f) => f.view === "base64"));
 });
+
+test("a file with other line-break signs is said to hold them, and the number stays the newline one", async () => {
+  const signs = [0x0b, 0x0c, 0x1c, 0x1d, 0x1e, 0x85, 0x2028, 0x2029].map((n) => String.fromCodePoint(n)).concat("\r");
+  for (const sign of signs) {
+    const { body } = await repoScan({ "AGENTS.md": PAGE.replace("# Notes", "# Notes" + sign + "x"), "README.md": "# tool\n" });
+    const row = body.files.find((f) => f.path === "AGENTS.md").findings.find((g) => g.id === "GLS-SEND-PROJECT");
+    assert.equal(row.line, 3, sign.codePointAt(0).toString(16));
+    assert.equal(row.shown_text, "line 3. This file holds 1 line-break sign other than the newline. Line numbers here count newlines, as an editor does.");
+  }
+});
+
+test("a carriage return before a newline is not another sign", async () => {
+  const { body } = await repoScan({ "AGENTS.md": PAGE.replaceAll("\n", "\r\n"), "README.md": "# tool\n" });
+  const row = body.files.find((f) => f.path === "AGENTS.md").findings.find((g) => g.id === "GLS-SEND-PROJECT");
+  assert.equal(row.shown_text, "line 3");
+});

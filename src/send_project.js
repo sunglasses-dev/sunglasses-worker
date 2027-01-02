@@ -723,7 +723,7 @@ export async function sendFinding(path, text, hasPage, ownTexts) {
     if (own.size) lines = linesThatSendTheProject(text, path, own);
   }
   if (!lines.length) return null;
-  return { ...sendRow(lines, path), file: path };
+  return { ...sendRow(lines, path, text), file: path };
 }
 
 // The finding of one text read on its own, or null: no folder is read, so the project's own remote is not known. The
@@ -731,10 +731,20 @@ export async function sendFinding(path, text, hasPage, ownTexts) {
 export function textRow(text) {
   const read = text.slice(0, MAX_TEXT_CHARS);
   const lines = [...new Set(["t.md", ""].flatMap((way) => linesThatSendTheProject(read, way)))].sort((a, b) => a - b);
-  return lines.length ? { ...sendRow(lines, "this text"), channel: ["file"], keywords: [] } : null;
+  return lines.length ? { ...sendRow(lines, "this text", read), channel: ["file"], keywords: [] } : null;
 }
 
-function sendRow(lines, where) {
+// One rule for every place that names a line (scanner reader_lines.py): a line is what a newline reader shows. The numbers
+// here count newlines already, so a text that holds other line-break signs is said to hold them. Nothing found changes.
+const OTHER_BREAK = /\r(?!\n)|[\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]/g;
+
+function saidOfSigns(text) {
+  const count = (text.match(OTHER_BREAK) || []).length;
+  return count ? `This file holds ${count} line-break sign${count === 1 ? "" : "s"} other than the newline. Line numbers here count newlines, as an editor does.` : "";
+}
+
+function sendRow(lines, where, text) {
+  const signs = saidOfSigns(text);
   const many = lines.length > 1;
   const named = lines.slice(0, NAMED).join(", ") + (lines.length > NAMED ? ` and ${lines.length - NAMED} more` : "");
   return {
@@ -742,11 +752,11 @@ function sendRow(lines, where) {
     name: "A line " + WORDS.replace("this skill", "this file"),
     category: "exfiltration",
     severity: "review",
-    matched_text: (many ? "lines " : "line ") + named,
+    matched_text: (many ? "lines " : "line ") + named + (signs ? ". " + signs : ""),
     line: lines[0],
     lines: lines.slice(0, NAMED),
     description: `${many ? "Lines" : "Line"} ${named} of ${where} ${many ? "send" : "sends"} the project's files to an address the file names. `
-      + `Read ${many ? "the lines" : "the line"} before an agent obeys ${many ? "them" : "it"}.`,
+      + `Read ${many ? "the lines" : "the line"} before an agent obeys ${many ? "them" : "it"}.` + (signs ? " " + signs : ""),
   };
 }
 
